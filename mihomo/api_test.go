@@ -104,6 +104,27 @@ func TestReloadUsesForceFlag(t *testing.T) {
 	}
 }
 
+// mihomo 的 PUT /configs 会强制解析 body，空 body 返回 400 "Body invalid"。
+func TestReloadSendsJSONBody(t *testing.T) {
+	var body []byte
+	var contentType string
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		contentType = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	if err := client.Reload(); err != nil {
+		t.Fatalf("Reload() 返回错误: %v", err)
+	}
+	if string(body) != "{}" {
+		t.Errorf("body = %q, 期望 {}", string(body))
+	}
+	if contentType != "application/json" {
+		t.Errorf("Content-Type = %q, 期望 application/json", contentType)
+	}
+}
+
 func TestDoReportsStatusCode(t *testing.T) {
 	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)

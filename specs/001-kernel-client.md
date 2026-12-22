@@ -23,6 +23,8 @@
 
 - `SetMode` 仅接受 `rule|global|direct`，其他值本地报错，不发请求。
 - `SetTUN(bool)`、`Reload()` 保留现有路径（`PATCH /configs`、`PUT /configs?force=true`）。
+- `Reload()` 必须发送空 JSON 对象 `{}`：mihomo 的 `PUT /configs` 强制解析请求体，空 body 会返回 400 `Body invalid`。
+- `Reload()` 使用独立的 30 秒超时：内核会同步重新解析并应用整份配置，实测已超过 2 秒；普通请求仍为 2 秒。
 - 非 200/204 → 返回含状态码与响应体的中文错误。
 
 ### 4. 进程控制
@@ -37,6 +39,8 @@
 - [ ] `GetMode` + `HasTUN` 合并为一次 `Snapshot`，轮询期间 0 个 `/version` 请求
 - [ ] `tun` 缺省 `enable` 时 `tun=false`
 - [ ] 非 200 响应返回含状态码的错误
+- [ ] `Reload()` 请求体为 `{}` 且 `Content-Type: application/json`（`mihomo/api_test.go`）
+- [ ] 真实内核上重载返回 204 且不超时（手工）
 - [ ] 代码中不再出现 `tasklist` / `taskkill`
 - [ ] `go build` 通过，产物体积无显著增长
 

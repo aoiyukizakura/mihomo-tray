@@ -10,8 +10,13 @@ import (
 	"time"
 )
 
-// requestTimeout 是单次 API 调用的上限。
-const requestTimeout = 2 * time.Second
+const (
+	// requestTimeout 是普通 API 调用的上限。
+	requestTimeout = 2 * time.Second
+	// reloadTimeout 是重载配置的上限：内核会同步重新解析并应用整份配置，
+	// 规则较多时实测已超过 2 秒。
+	reloadTimeout = 30 * time.Second
+)
 
 // Client 是与 mihomo REST API 通信的客户端。
 type Client struct {
@@ -53,14 +58,19 @@ func (c *Client) newRequest(method, path string, body []byte) (*http.Request, er
 	return req, nil
 }
 
-// do 执行写操作并归一化错误信息。
-func (c *Client) do(method, path string, body []byte, action string) error {
+// do 执行写操作并归一化错误信息。timeout 为 0 时使用默认超时。
+func (c *Client) do(method, path string, body []byte, action string, timeout time.Duration) error {
 	req, err := c.newRequest(method, path, body)
 	if err != nil {
 		return fmt.Errorf("%s失败: 创建请求失败: %w", action, err)
 	}
 
-	resp, err := c.HTTPClient.Do(req)
+	client := c.HTTPClient
+	if timeout > 0 {
+		client = &http.Client{Timeout: timeout}
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("%s失败: API 请求失败: %w", action, err)
 	}
@@ -126,7 +136,7 @@ func (c *Client) SetMode(mode string) error {
 	if err != nil {
 		return fmt.Errorf("切换代理模式失败: 序列化请求失败: %w", err)
 	}
-	return c.do(http.MethodPatch, "/configs", body, "切换代理模式")
+	return c.do(http.MethodPatch, "/configs", body, "切换代理模式", 0)
 }
 
 // SetTUN 开启或关闭 TUN。
@@ -137,10 +147,15 @@ func (c *Client) SetTUN(enable bool) error {
 	if err != nil {
 		return fmt.Errorf("切换 TUN 失败: 序列化请求失败: %w", err)
 	}
-	return c.do(http.MethodPatch, "/configs", body, "切换 TUN")
+	return c.do(http.MethodPatch, "/configs", body, "切换 TUN", 0)
 }
 
 // Reload 触发 mihomo 重载 config.yaml。
+//
+// 两处 mihomo 行为需要兼容：
+//  1. PUT /configs 会强制解析请求体，空 body 被判为非法（400 "Body invalid"），
+//     必须显式发送一个空 JSON 对象；
+//  2. 重载会同步重新解析并应用整份配置，实测耗时已超过 2 秒，需放宽超时。
 func (c *Client) Reload() error {
-	return c.do(http.MethodPut, "/configs?force=true", nil, "重载配置")
+	return c.do(http.MethodPut, "/configs?force=true", []byte("{}"), "重载配置", reloadTimeout)
 }
