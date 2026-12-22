@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mihomo-tray/clock"
+	"mihomo-tray/diagnostic"
 	"mihomo-tray/domain"
 	"mihomo-tray/notice"
 	"mihomo-tray/state"
@@ -43,17 +44,26 @@ type AutoStart interface {
 	Set(enabled bool, exePath string) notice.Notice
 }
 
+// Clipboard 抽象纯文本剪贴板写入；适配器只返回是否成功，不泄露原始系统错误。
+type Clipboard interface {
+	WriteText(text string) bool
+}
+
 // Options 是构造 Controller 所需的依赖。
 type Options struct {
 	Kernel       Kernel
 	SystemProxy  SystemProxy
 	AutoStart    AutoStart
+	Clipboard    Clipboard
 	Poll         *state.Poller
 	Clock        clock.Clock
 	Bypass       []string
 	MixedPort    int
 	ExePath      string
 	TrayElevated bool
+	AppVersion   string
+	ConfigPath   string
+	KernelPath   string
 }
 
 // Controller 串联内核、系统代理与状态。
@@ -61,15 +71,22 @@ type Controller struct {
 	kernel       Kernel
 	sysProxy     SystemProxy
 	autoStart    AutoStart
+	clipboard    Clipboard
 	poll         *state.Poller
 	clock        clock.Clock
 	bypass       []string
 	mixedPort    int
 	exePath      string
 	trayElevated bool
+	appVersion   string
+	configPath   string
+	kernelPath   string
 
 	// proxyMu 只串行化系统代理的读写，不覆盖内核启动/重载的等待。
 	proxyMu sync.Mutex
+	// copyMu 串行化剪贴板写入顺序；exitMu 让结果发布与退出入口线性化。
+	copyMu  sync.Mutex
+	exitMu  sync.Mutex
 	exiting atomic.Bool
 }
 
@@ -79,12 +96,16 @@ func New(opts Options) *Controller {
 		kernel:       opts.Kernel,
 		sysProxy:     opts.SystemProxy,
 		autoStart:    opts.AutoStart,
+		clipboard:    opts.Clipboard,
 		poll:         opts.Poll,
 		clock:        clock.Or(opts.Clock),
 		bypass:       opts.Bypass,
 		mixedPort:    opts.MixedPort,
 		exePath:      opts.ExePath,
 		trayElevated: opts.TrayElevated,
+		appVersion:   opts.AppVersion,
+		configPath:   opts.ConfigPath,
+		kernelPath:   opts.KernelPath,
 	}
 	if c.poll == nil {
 		c.poll = state.NewPoller(nil, nil)
@@ -460,12 +481,56 @@ func (c *Controller) ReportConfigFailure(failure notice.Notice) {
 	}
 }
 
+// CopyDiagnostics 在后台把白名单诊断报告写入系统剪贴板，不占用内核操作槽。
+func (c *Controller) CopyDiagnostics() { go c.copyDiagnostics() }
+
+func (c *Controller) copyDiagnostics() {
+	c.copyMu.Lock()
+	defer c.copyMu.Unlock()
+	if c.exiting.Load() {
+		return
+	}
+
+	view := c.poll.Snapshot()
+	report := diagnostic.NewReport(c.appVersion)
+	report.ConfigPath = c.configPath
+	report.KernelPath = c.kernelPath
+	// D 阶段没有可靠的内核 PID/管理员观测来源，显式保持未知。
+	report.KernelPID = 0
+	report.KernelAdmin = domain.TriUnknown
+	report.Mode = view.Facts.Mode
+	report.SystemProxyOn = view.Facts.SystemProxy
+	report.TunOn = view.Facts.TunOn
+	report.AutoStartOn = view.Facts.AutoStart
+	report.LastError = view.LastError
+	for _, issue := range view.Issues {
+		if issue.Key == state.IssueConfig {
+			report.ConfigError = issue.Notice
+			break
+		}
+	}
+
+	wrote := c.clipboard != nil && c.clipboard.WriteText(diagnostic.Format(report))
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	if c.exiting.Load() {
+		return
+	}
+	if wrote {
+		c.poll.ReportSuccess(state.IssueDiagnostics, notice.New(notice.DiagnosticsCopied))
+	} else {
+		c.poll.ReportError(state.IssueDiagnostics, notice.New(notice.ClipboardUnavailable))
+	}
+}
+
 // Shutdown 置 Exiting、使旧代次失效，再先关代理后停受管内核。
 //
 // D 阶段仍同步完成清理后由 main 请求 systray.Quit；失败保留与重试在 E4/T20 交付。
 func (c *Controller) Shutdown() {
+	c.exitMu.Lock()
 	c.exiting.Store(true)
 	c.poll.BeginExit()
+	c.exitMu.Unlock()
 	c.proxyMu.Lock()
 	proxyFailure := c.sysProxy.Disable()
 	c.proxyMu.Unlock()

@@ -3,6 +3,7 @@ package diagnostic
 
 import (
 	"path/filepath"
+	"strings"
 
 	"mihomo-tray/domain"
 	"mihomo-tray/notice"
@@ -37,6 +38,9 @@ func NewReport(appVersion string) DiagnosticReport {
 // 只输出绝对路径本身，不读取环境变量、命令行或配置正文。
 func LocalPath(path string) string {
 	if path == "" || !filepath.IsAbs(path) {
+		return ""
+	}
+	if strings.IndexFunc(path, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return ""
 	}
 	return filepath.Clean(path)

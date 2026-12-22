@@ -233,3 +233,18 @@ func findMihomo() (string, error) {
 
 	return "", errors.New("mihomo executable not found")
 }
+
+// FindExecutable 返回当前解析到的 mihomo 绝对路径；无法确定时返回空串。
+//
+// 只读文件系统定位，不启动内核；诊断报告只展示路径，不把它当成管理员状态依据。
+func FindExecutable() string {
+	path, err := findMihomo()
+	if err != nil {
+		return ""
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	return absolute
+}

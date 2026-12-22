@@ -105,9 +105,18 @@ D 阶段没有可靠内核管理员/PID观测来源时显式显示“未知/未�
 
 ### 4.3 验收
 
-- [ ] 纯构造器表驱动：有/无配置错误、未知 PID/管理员、模式非法枚举；逐字段断言仅白名单；无空闲/错误字段泄露。
-- [ ] 对抗输入：坏 YAML 根值为随机 secret/片段、401/403/500 响应回显 secret、实际 secret 为空与单字符、含 userinfo/query 的控制器地址/错误链；菜单 D1 文本与 clipboard 载荷均不含秘密或原响应。
+- [x] 纯构造器表驱动：有/无配置错误、未知 PID/管理员、模式非法枚举；逐字段断言仅白名单；无空闲/错误字段泄露。
+- [x] 对抗输入：坏 YAML 根值为随机 secret/片段、401/403/500 响应回显 secret、实际 secret 为空与单字符、含 userinfo/query 的控制器地址/错误链；菜单 D1 文本与 clipboard 载荷均不含秘密或原响应。
 - [ ] 假 Clipboard 的占用/重试后成功、常失败、内存移交边界单测；真实剪贴板粘贴可读且 CRLF 正确（手工）。
+
+### 4.4 实施记录（2026-12-22，T14）
+
+- 纯构造器：`C:\Users\samui\Claude-Code\mihomo-tray\diagnostic\format.go` 只接收 `DiagnosticReport`，按本节固定 12 行、CRLF 且无尾换行；`C:\Users\samui\Claude-Code\mihomo-tray\diagnostic\format_test.go` 表驱动覆盖有/无配置错误、未知 PID/管理员、非法模式、控制字符路径、版本注入和回归黄金输出。`C:\Users\samui\Claude-Code\mihomo-tray\diagnostic\report.go` 的 `LocalPath` 拒绝控制字符，`C:\Users\samui\Claude-Code\mihomo-tray\mihomo\process.go` 的 `FindExecutable` 只读解析已存在的绝对路径。
+- 剪贴板边界：`C:\Users\samui\Claude-Code\mihomo-tray\clipboard\clipboard_windows.go` 使用 `OpenClipboard`（最多 5 次、每次间隔 40ms）、`EmptyClipboard`、`GlobalAlloc` + UTF-16 终止 NUL、`SetClipboardData(CF_UNICODETEXT)`；仅在系统接管后不移交释放，失败释放未移交内存。`C:\Users\samui\Claude-Code\mihomo-tray\clipboard\clipboard_test.go` 用 fake API 验证编码、有界重试、失败路径与所有权边界；未调用真实剪贴板做单测，避免污染用户粘贴板。
+- 反馈与并发：`C:\Users\samui\Claude-Code\mihomo-tray\controller\controller.go` 的后台复制串行化写入，成功发布 8 秒「已复制诊断信息」，失败发布常驻可重试的固定问题「无法写入系统剪贴板；请稍后重试」；退出完成后迟到结果不发布。`C:\Users\samui\Claude-Code\mihomo-tray\controller\diagnostics_test.go` 用假时钟、可控假 Clipboard 和阻塞写入验证成功/过期、失败/重试、8 个并发调用串行、写入中退出不迟到、快照变化不影响已构造报告。`C:\Users\samui\Claude-Code\mihomo-tray\menu\presentation.go` 在版本项前提供「复制诊断信息」，退出时禁用；`C:\Users\samui\Claude-Code\mihomo-tray\menu\menu_test.go` 验证固定槽位、启用/禁用条件和点击转发。
+- 对抗证据：`C:\Users\samui\Claude-Code\mihomo-tray\controller\diagnostics_adversarial_test.go` 用真实 `config.Load` 喂坏 YAML 根值/内联 secret、用 httptest 回显 Authorization 的 401/403/500、配置中 secret 为空和单字符、带 userinfo/query 的控制器地址，断言 D1 受控文本和最终剪贴板载荷均不含原始秘密或响应；`C:\Users\samui\Claude-Code\mihomo-tray\menu\d1_adversarial_test.go` 直接从真实坏 YAML 的受控失败构造菜单行，断言行文本/tooltip 不含原始值。
+- 自动验证：`gofmt -l .` 无输出、`go vet ./...`、`go test ./... -count=1`、`go test -race ./... -count=1`、`git diff --check` 均通过。`go list -deps ./menu` 仍仅依赖内部 notice/domain/clock/state/menu，`clipboard`/`diagnostic` 无内部业务依赖，未新增模块依赖、轮询或网络。注入构建（阶段完成前脏树）版本 `v0.0.0-10-g6bb7df4652d4-dirty`，产物 7,537,152 字节，低于 8,388,608 字节预算，`--version` 精确匹配。
+- 待手工验收：真实 Windows 剪贴板的成功粘贴、占用失败提示与再次复制重试、CRLF 粘贴可读，以及真实托盘菜单点击，本轮未执行；因此本节第三条验收与 T14 保留待办，不把 fake 或进程内结果表述为真实桌面验收。
 
 ## 5. D5-1：断网风险告警与修复
 

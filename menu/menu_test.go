@@ -195,7 +195,7 @@ func actionsByID(s state.ViewModel) map[actionID]actionView {
 
 func TestRenderActionsHealthyAndTunUnknown(t *testing.T) {
 	actions := actionsByID(healthyView())
-	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionQuit} {
+	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionDiagnostics, actionQuit} {
 		if !actions[id].enabled {
 			t.Errorf("健康空闲态动作 %s 不应禁用: %+v", id, actions[id])
 		}
@@ -230,7 +230,7 @@ func TestRenderActionsExplainsDisabledReasons(t *testing.T) {
 			name:        "reloading keeps local actions",
 			view:        withOperation(healthyView(), domain.OpReloading),
 			reason:      "重载进行中",
-			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionQuit},
+			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionDiagnostics, actionQuit},
 			disabledIDs: []actionID{actionRule, actionGlobal, actionDirect, actionTun, actionReload},
 		},
 		{
@@ -239,7 +239,7 @@ func TestRenderActionsExplainsDisabledReasons(t *testing.T) {
 				Process: domain.ProcessObservation{State: domain.ProcessAbsent}, API: domain.UncheckedAPI(),
 			}}},
 			reason:      "内核未运行",
-			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionQuit},
+			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionDiagnostics, actionQuit},
 			disabledIDs: []actionID{actionRule, actionGlobal, actionDirect, actionTun, actionReload},
 		},
 		{
@@ -249,7 +249,7 @@ func TestRenderActionsExplainsDisabledReasons(t *testing.T) {
 				API:     domain.APIObservation{Health: domain.APIAuthFailed},
 			}}},
 			reason:      "API 鉴权失败",
-			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionQuit},
+			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionDiagnostics, actionQuit},
 			disabledIDs: []actionID{actionRule, actionGlobal, actionDirect, actionTun, actionReload},
 		},
 		{
@@ -258,21 +258,21 @@ func TestRenderActionsExplainsDisabledReasons(t *testing.T) {
 				Process: domain.ProcessObservation{State: domain.ProcessPresentUnowned}, API: domain.UncheckedAPI(),
 			}}},
 			reason:      "内核不受本应用管理",
-			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionQuit},
+			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionDiagnostics, actionQuit},
 			disabledIDs: []actionID{actionRule, actionGlobal, actionDirect, actionTun, actionReload},
 		},
 		{
 			name:        "starting kernel",
 			view:        withOperation(state.ViewModel{}, domain.OpStartingKernel),
 			reason:      "正在启动内核",
-			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionQuit},
+			enabledIDs:  []actionID{actionProxy, actionAutoStart, actionDiagnostics, actionQuit},
 			disabledIDs: []actionID{actionRule, actionGlobal, actionDirect, actionTun, actionReload},
 		},
 		{
 			name:        "exiting",
 			view:        withOperation(healthyView(), domain.OpExiting),
 			reason:      "正在退出",
-			disabledIDs: []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionQuit},
+			disabledIDs: []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionDiagnostics, actionQuit},
 		},
 	}
 	for _, tc := range cases {
@@ -458,6 +458,7 @@ func (a *fakeActions) SetMode(mode string) { a.events <- actionEvent{name: "mode
 func (a *fakeActions) ToggleTUN()          { a.events <- actionEvent{name: "tun"} }
 func (a *fakeActions) Reload()             { a.events <- actionEvent{name: "reload"} }
 func (a *fakeActions) ToggleAutoStart()    { a.events <- actionEvent{name: "autostart"} }
+func (a *fakeActions) CopyDiagnostics()    { a.events <- actionEvent{name: "copyDiagnostics"} }
 func (a *fakeActions) ClearIssue(key state.IssueKey) {
 	a.events <- actionEvent{name: "clear", key: key}
 }
@@ -503,8 +504,11 @@ func TestMenuApplyUsesStableOrderedRowsAndAvoidsFlicker(t *testing.T) {
 		titles[5] != "内核运行中 · rule" {
 		t.Fatalf("top-level lines out of order: %v", titles)
 	}
-	if titles[len(titles)-1] != "mihomo-tray test-version" {
-		t.Fatalf("version 应及时位于底部: %v", titles)
+	if len(titles) < 2 || titles[len(titles)-2] != "mihomo-tray test-version" || titles[len(titles)-1] != "退出" {
+		t.Fatalf("版本应位于退出之前并保持底部: %v", titles)
+	}
+	if len(titles) < 3 || titles[len(titles)-3] != "复制诊断信息" {
+		t.Fatalf("复制诊断信息应位于版本之前: %v", titles)
 	}
 	foundReload := false
 	for _, title := range titles {
@@ -582,6 +586,7 @@ func TestMenuActionClicksDispatchOnce(t *testing.T) {
 		{actionTun, actionEvent{name: "tun"}},
 		{actionReload, actionEvent{name: "reload"}},
 		{actionAutoStart, actionEvent{name: "autostart"}},
+		{actionDiagnostics, actionEvent{name: "copyDiagnostics"}},
 		{actionQuit, actionEvent{name: "quit"}},
 	}
 	for _, step := range steps {

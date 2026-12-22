@@ -221,6 +221,7 @@ type testController struct {
 	k     *fakeKernel
 	proxy *fakeProxy
 	auto  *fakeAutoStart
+	clip  *fakeClipboard
 	fake  *clocktest.Fake
 }
 
@@ -235,19 +236,24 @@ func newTestController(t *testing.T, kernel *fakeKernel, proxy *fakeProxy, auto 
 	fakeClock := clocktest.New(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	poll := state.NewPoller(nil, nil)
 	poll.SetClock(fakeClock)
+	clip := newFakeClipboard()
 	c := New(Options{
 		Kernel:       kernel,
 		SystemProxy:  proxy,
 		AutoStart:    auto,
+		Clipboard:    clip,
 		Poll:         poll,
 		Clock:        fakeClock,
 		Bypass:       []string{"*.example.com"},
 		MixedPort:    7890,
 		ExePath:      `C:\mihomo-tray.exe`,
 		TrayElevated: true,
+		AppVersion:   "v1.2.3-test",
+		ConfigPath:   `C:\Users\example\config.yaml`,
+		KernelPath:   `C:\Apps\mihomo.exe`,
 	})
 	t.Cleanup(poll.Stop)
-	return &testController{c: c, poll: poll, k: kernel, proxy: proxy, auto: auto, fake: fakeClock}
+	return &testController{c: c, poll: poll, k: kernel, proxy: proxy, auto: auto, clip: clip, fake: fakeClock}
 }
 
 func waitUntil(t *testing.T, what string, condition func() bool) {

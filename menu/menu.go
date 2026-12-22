@@ -15,6 +15,7 @@ type Actions interface {
 	ToggleTUN()
 	Reload()
 	ToggleAutoStart()
+	CopyDiagnostics()
 	ClearIssue(key state.IssueKey)
 	Quit()
 }
@@ -131,7 +132,7 @@ func (m *Menu) Build() {
 	for _, action := range renderActions(state.ViewModel{}) {
 		initial[action.id] = action
 	}
-	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionQuit} {
+	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionDiagnostics} {
 		view := initial[id]
 		item := m.backend.AddItem(view.text, view.tooltip, view.checkable, view.checked)
 		m.actionSlots[id] = &menuSlot{
@@ -156,6 +157,17 @@ func (m *Menu) Build() {
 		tooltip: "mihomo-tray 版本",
 		shown:   true,
 		enabled: false,
+	}
+
+	quitView := initial[actionQuit]
+	quitItem := m.backend.AddItem(quitView.text, quitView.tooltip, quitView.checkable, quitView.checked)
+	m.actionSlots[actionQuit] = &menuSlot{
+		id:      string(actionQuit),
+		item:    quitItem,
+		title:   quitView.text,
+		tooltip: quitView.tooltip,
+		shown:   true,
+		enabled: true,
 	}
 
 	go m.handleClicks()
@@ -224,6 +236,8 @@ func (m *Menu) handleClicks() {
 			m.actions.Reload()
 		case <-m.actionSlots[actionAutoStart].item.Clicked():
 			m.actions.ToggleAutoStart()
+		case <-m.actionSlots[actionDiagnostics].item.Clicked():
+			m.actions.CopyDiagnostics()
 		case <-m.actionSlots[actionQuit].item.Clicked():
 			m.actions.Quit()
 			return

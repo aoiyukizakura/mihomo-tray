@@ -254,14 +254,15 @@ func modeLabel(mode notice.Mode) string {
 type actionID string
 
 const (
-	actionProxy     actionID = "proxy"
-	actionRule      actionID = "rule"
-	actionGlobal    actionID = "global"
-	actionDirect    actionID = "direct"
-	actionTun       actionID = "tun"
-	actionReload    actionID = "reload"
-	actionAutoStart actionID = "autostart"
-	actionQuit      actionID = "quit"
+	actionProxy       actionID = "proxy"
+	actionRule        actionID = "rule"
+	actionGlobal      actionID = "global"
+	actionDirect      actionID = "direct"
+	actionTun         actionID = "tun"
+	actionReload      actionID = "reload"
+	actionAutoStart   actionID = "autostart"
+	actionDiagnostics actionID = "diagnostics"
+	actionQuit        actionID = "quit"
 )
 
 type actionView struct {
@@ -294,10 +295,12 @@ func renderActions(s state.ViewModel) []actionView {
 	applyUnavailableReason(&reload, kernelReason)
 	autoStart := actionView{id: actionAutoStart, text: "开机自启动", tooltip: "登录 Windows 时自动运行", enabled: exitReason == "", checked: s.Facts.AutoStart, checkable: true}
 	applyUnavailableReason(&autoStart, exitReason)
+	diagnostics := actionView{id: actionDiagnostics, text: "复制诊断信息", tooltip: "复制版本、路径、状态与受控问题摘要；不含配置正文或密钥", enabled: exitReason == ""}
+	applyUnavailableReason(&diagnostics, exitReason)
 	quit := actionView{id: actionQuit, text: "退出", tooltip: "关闭系统代理并退出", enabled: exitReason == ""}
 	applyUnavailableReason(&quit, exitReason)
 
-	return []actionView{proxy, rule, global, direct, tun, reload, autoStart, quit}
+	return []actionView{proxy, rule, global, direct, tun, reload, autoStart, diagnostics, quit}
 }
 
 func applyUnavailableReason(action *actionView, reason string) {

@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"mihomo-tray/autostart"
+	"mihomo-tray/clipboard"
 	"mihomo-tray/config"
 	"mihomo-tray/controller"
 	"mihomo-tray/domain"
@@ -85,11 +86,15 @@ func run(configPath string) {
 		Kernel:       kernel,
 		SystemProxy:  systemProxyAdapter{},
 		AutoStart:    autoStartAdapter{},
+		Clipboard:    clipboardAdapter{},
 		Poll:         poll,
 		Bypass:       cfg.FakeIPFilter,
 		MixedPort:    cfg.MixedPort,
 		ExePath:      executablePath(),
 		TrayElevated: isElevated(),
+		AppVersion:   version,
+		ConfigPath:   path,
+		KernelPath:   mihomo.FindExecutable(),
 	})
 
 	// 退出路径有两条（菜单 Quit 与 systray.Quit 回调），用 Once 保证只清理一次。
@@ -136,6 +141,7 @@ func (a *actions) SetMode(mode string) { a.ctrl.SetMode(mode) }
 func (a *actions) ToggleTUN()          { a.ctrl.ToggleTUN() }
 func (a *actions) Reload()             { a.ctrl.Reload() }
 func (a *actions) ToggleAutoStart()    { a.ctrl.ToggleAutoStart() }
+func (a *actions) CopyDiagnostics()    { a.ctrl.CopyDiagnostics() }
 func (a *actions) ClearIssue(key state.IssueKey) {
 	a.ctrl.ClearIssue(key)
 }
@@ -225,6 +231,11 @@ func (systemProxyAdapter) Disable() notice.Notice {
 	}
 	return notice.Notice{}
 }
+
+// clipboardAdapter 在系统边界只交出 bool，固定失败文案由 controller 产生。
+type clipboardAdapter struct{}
+
+func (clipboardAdapter) WriteText(text string) bool { return clipboard.WriteText(text) }
 
 // autoStartAdapter 在注册表边界映射固定失败。
 type autoStartAdapter struct{}
