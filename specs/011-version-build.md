@@ -87,4 +87,5 @@ var version = defaultVersion // 构建脚本以 -ldflags -X 设置，-X 不能�
 - `internal/versiongen` 是 Makefile 的 `tools/build` 与 CI 共用的唯一生成实现；`tools/versiongen` 仅作只读查看入口。构建参数直接传给 `go build`，不经过 shell 拼接；标签/哈希/最终版本逐层白名单校验，错误只返回固定类别。
 - 自动化：`gofmt -l .` 无输出；`go vet ./...` 通过；`go test ./... -count=1` 通过。`internal/versiongen` fixture 覆盖精确/领先 tag、staged/untracked dirty、无 tag、无关 tag、非法/元字符 tag、空库/非库、浅克隆和 Git 关键命令失败；`tools/build` 对真实根模块完成未注入 `dev` 与 sentinel `v99.8.7` 构建，并精确比对 `--version` stdout。
 - 本地实际注入：`go run ./tools/build -output mihomo-tray.exe` 得到并核验 `v0.0.0-6-g97e832d7b560-dirty`，PowerShell 捕获 stdout 完全相等；大小 7,346,176 字节，预算 8,388,608 字节。默认 `go run . --version` 精确输出 `dev`；脏树上 `go run ./tools/versiongen -release` 退出 1，未生成或打印发布版本。
+- 干净树正式构建：提交 `e80647d` 上运行 `go run ./tools/build -release -output mihomo-tray.exe` 通过；注入并捕获得到 `v0.0.0-7-ge80647d546f6`，大小 7,346,176 字节。最终真实菜单视觉验收仍在阶段集成时记录。
 - CI 已配置 `fetch-depth: 0` / `fetch-tags: true`，使用同一 `tools/build` 并打印预算/实际大小；尚未在远端 runner 执行。
