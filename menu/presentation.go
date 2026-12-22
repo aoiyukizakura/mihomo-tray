@@ -260,6 +260,7 @@ const (
 	actionDirect      actionID = "direct"
 	actionTun         actionID = "tun"
 	actionReload      actionID = "reload"
+	actionRestart     actionID = "restart"
 	actionAutoStart   actionID = "autostart"
 	actionDiagnostics actionID = "diagnostics"
 	actionQuit        actionID = "quit"
@@ -293,6 +294,7 @@ func renderActions(s state.ViewModel) []actionView {
 	applyUnavailableReason(&tun, kernelReason)
 	reload := actionView{id: actionReload, text: "重载配置", tooltip: "让 mihomo 重新加载配置文件", enabled: kernelReason == ""}
 	applyUnavailableReason(&reload, kernelReason)
+	restart := actionView{id: actionRestart, text: "重启内核", tooltip: "程序会停止受管内核并重新启动；不会接管外部或未知进程", enabled: restartAvailable(s)}
 	autoStart := actionView{id: actionAutoStart, text: "开机自启动", tooltip: "登录 Windows 时自动运行", enabled: exitReason == "", checked: s.Facts.AutoStart, checkable: true}
 	applyUnavailableReason(&autoStart, exitReason)
 	diagnostics := actionView{id: actionDiagnostics, text: "复制诊断信息", tooltip: "复制版本、路径、状态与受控问题摘要；不含配置正文或密钥", enabled: exitReason == ""}
@@ -300,7 +302,26 @@ func renderActions(s state.ViewModel) []actionView {
 	quit := actionView{id: actionQuit, text: "退出", tooltip: "关闭系统代理并退出", enabled: exitReason == ""}
 	applyUnavailableReason(&quit, exitReason)
 
-	return []actionView{proxy, rule, global, direct, tun, reload, autoStart, diagnostics, quit}
+	return []actionView{proxy, rule, global, direct, tun, reload, restart, autoStart, diagnostics, quit}
+}
+
+// restartAvailable 仅在 D5 明确给出了“重启内核”修复路径时显示动作。
+func restartAvailable(s state.ViewModel) bool {
+	if !s.Facts.SystemProxy || exitUnavailableReason(s.Operation) != "" || s.Operation.BlocksKernel() {
+		return false
+	}
+	kernel := s.Facts.Kernel
+	if kernel.API.Health == domain.APIAuthFailed {
+		return false
+	}
+	switch kernel.Process.State {
+	case domain.ProcessAbsent:
+		return true
+	case domain.ProcessPresentManaged:
+		return kernel.API.Health == domain.APIUnresponsive
+	default:
+		return false
+	}
 }
 
 func applyUnavailableReason(action *actionView, reason string) {

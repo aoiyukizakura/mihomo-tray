@@ -10,7 +10,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"mihomo-tray/internal/loopback"
 	"mihomo-tray/notice"
+	"mihomo-tray/state"
 )
 
 const (
@@ -19,7 +21,7 @@ const (
 	// DefaultControllerPort 是 external-controller 的默认端口。
 	DefaultControllerPort = 9090
 	// DefaultControllerHost 是本机 API 的固定访问地址。
-	DefaultControllerHost = "127.0.0.1"
+	DefaultControllerHost = loopback.DefaultHost
 	// EnvConfigPath 可用环境变量覆盖配置文件路径。
 	EnvConfigPath = "MIHOMO_CONFIG"
 )
@@ -35,6 +37,16 @@ type Config struct {
 	rawController string // 仅用于宿主分类 D5-2 风险，不直接渲染
 	hasSecret     bool   // 仅表示是否配置了非空 secret
 }
+
+// Exposure 是 external-controller 监听暴露分类。
+type Exposure = loopback.Exposure
+
+const (
+	ExposureLoopback  = loopback.ExposureLoopback
+	ExposureWildcard  = loopback.ExposureWildcard
+	ExposureRemote    = loopback.ExposureRemote
+	ExposureUncertain = loopback.ExposureUncertain
+)
 
 // Default 返回一份可直接使用的默认配置。
 func Default() *Config {
@@ -91,20 +103,55 @@ func Load(path string) (*Config, notice.Notice) {
 		cfg.MixedPort = port
 	}
 
-	if addr, ok := raw["external-controller"].(string); ok && strings.TrimSpace(addr) != "" {
-		cfg.ControllerAddr = normalizeController(addr)
-	}
-
 	if secret, ok := raw["secret"].(string); ok {
 		cfg.Secret = secret
 	}
 	cfg.hasSecret = cfg.Secret != ""
 	if rawController, ok := raw["external-controller"].(string); ok {
 		cfg.rawController = strings.TrimSpace(rawController)
+		if cfg.rawController != "" {
+			cfg.ControllerAddr = normalizeController(cfg.rawController)
+		}
 	}
 
 	cfg.FakeIPFilter = parseFakeIPFilter(raw)
 	return cfg, notice.Notice{}
+}
+
+// ControllerExposure 分类原始 external-controller，但只返回固定枚举。
+func (c *Config) ControllerExposure() Exposure {
+	if c == nil || c.rawController == "" {
+		return ExposureLoopback
+	}
+	_, exposure := loopback.Normalize(c.rawController)
+	return exposure
+}
+
+// ControllerWarnings 只从加载后的配置派生固定级别告警；原始值与 secret 不离开此方法。
+func (c *Config) ControllerWarnings() []state.ConfigWarning {
+	if c == nil || c.rawController == "" {
+		return nil
+	}
+	switch c.ControllerExposure() {
+	case ExposureWildcard, ExposureRemote:
+		if c.hasSecret {
+			return []state.ConfigWarning{{
+				Code:     state.WarningControllerExposed,
+				Severity: notice.SeverityWarning,
+			}}
+		}
+		return []state.ConfigWarning{{
+			Code:     state.WarningControllerExposedNoSecret,
+			Severity: notice.SeverityError,
+		}}
+	case ExposureUncertain:
+		return []state.ConfigWarning{{
+			Code:     state.WarningControllerUncertain,
+			Severity: notice.SeverityWarning,
+		}}
+	default:
+		return nil
+	}
 }
 
 var yamlLinePattern = regexp.MustCompile(`line ([0-9]+)`)
@@ -143,28 +190,8 @@ func intValue(v interface{}) (int, bool) {
 // 支持 "host:port"、":port"、"0.0.0.0:port" 三种写法；host 为空或通配时统一
 // 使用环回地址（API 只在本机使用）。
 func normalizeController(addr string) string {
-	addr = strings.TrimSpace(addr)
-	addr = strings.TrimPrefix(addr, "http://")
-	addr = strings.TrimPrefix(addr, "https://")
-
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		// 可能只写了端口，或者只写了主机。
-		if p, convErr := strconv.Atoi(addr); convErr == nil && p > 0 {
-			host, portStr = "", addr
-		} else {
-			host, portStr = addr, ""
-		}
-	}
-
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 {
-		port = DefaultControllerPort
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
-		host = DefaultControllerHost
-	}
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	normalized, _ := loopback.Normalize(addr)
+	return normalized
 }
 
 // parseFakeIPFilter 读取 dns.fake-ip-filter 并转换成 Windows 代理例外。

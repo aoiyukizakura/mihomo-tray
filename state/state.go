@@ -526,6 +526,12 @@ func deriveRisks(f Facts, op domain.OperationState) []Risk {
 	}
 
 	kernel := f.Kernel
+	// 401/403 是已观测到的鉴权结果，优先于进程分类：即使进程恰好退出或属于
+	// 外部实例，也不能把鉴权失败误写成“重启内核即可恢复”。
+	if kernel.API.Health == domain.APIAuthFailed {
+		risks = append(risks, Risk{Code: RiskProxyAuthFailed, Severity: notice.SeverityError})
+		return risks
+	}
 	switch kernel.Process.State {
 	case domain.ProcessPresentUnowned:
 		risks = append(risks, Risk{Code: RiskProxyExternalKernel, Severity: notice.SeverityError})
@@ -536,8 +542,6 @@ func deriveRisks(f Facts, op domain.OperationState) []Risk {
 	}
 
 	switch kernel.API.Health {
-	case domain.APIAuthFailed:
-		risks = append(risks, Risk{Code: RiskProxyAuthFailed, Severity: notice.SeverityError})
 	case domain.APIUnresponsive:
 		if kernel.Process.State == domain.ProcessPresentManaged {
 			risks = append(risks, Risk{Code: RiskProxyKernelUnresponsive, Severity: notice.SeverityError})
@@ -545,7 +549,9 @@ func deriveRisks(f Facts, op domain.OperationState) []Risk {
 			risks = append(risks, Risk{Code: RiskProxyKernelUnknown, Severity: notice.SeverityError})
 		}
 	case domain.APIUnchecked:
-		if kernel.Process.State == domain.ProcessUnknown {
+		// 受管进程存在但 API 尚未有有效观测时也不能报健康；未知与
+		// 受管两种已观测进程都保留保守风险，交给下一次真实快照解除。
+		if kernel.Process.State == domain.ProcessPresentManaged || kernel.Process.State == domain.ProcessUnknown {
 			risks = append(risks, Risk{Code: RiskProxyKernelUnknown, Severity: notice.SeverityError})
 		}
 	}

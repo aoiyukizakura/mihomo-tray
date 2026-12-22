@@ -260,3 +260,102 @@ func TestDoReportsStatusWithoutRawResponse(t *testing.T) {
 		t.Errorf("响应体进入 Notice: %q", got.Text())
 	}
 }
+
+func TestNewClientOnlyTargetsLoopback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer secret-value" {
+			t.Errorf("Authorization = %q", got)
+		}
+		_, _ = io.WriteString(w, `{"mode":"rule","tun":{"enable":false}}`)
+	}))
+	defer server.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 即使配置或旧调用方给出公网、通配、域名或非规范地址，请求也只发往
+	// 重新归一化后的本机回环，且仍携带同一份 secret。
+	for _, raw := range []string{
+		net.JoinHostPort("203.0.113.10", port),
+		"0.0.0.0:" + port,
+		"localhost:" + port,
+		"http://localhost:" + port,
+		"https://localhost:" + port,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			client := NewClient(raw, "secret-value")
+			if !strings.HasPrefix(client.BaseURL, "http://127.0.0.1:") && !strings.HasPrefix(client.BaseURL, "http://[::1]:") {
+				t.Fatalf("BaseURL = %q, want loopback", client.BaseURL)
+			}
+			if got := client.Snapshot(); got.Health != domain.APIUsable {
+				t.Fatalf("Snapshot() = %+v", got)
+			}
+		})
+	}
+}
+
+func TestEveryAPIMutationRejectsRedirect(t *testing.T) {
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	operations := []struct {
+		name string
+		call func(*Client) notice.Notice
+	}{
+		{"snapshot", func(client *Client) notice.Notice { return client.Snapshot().Problem }},
+		{"set mode", func(client *Client) notice.Notice { return client.SetMode("rule") }},
+		{"set tun", func(client *Client) notice.Notice { return client.SetTUN(true) }},
+		{"reload", func(client *Client) notice.Notice { return client.Reload() }},
+	}
+	for _, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			followed = false
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL, http.StatusFound)
+			})
+			got := operation.call(client)
+			if got.Code() != notice.APIUnexpectedStatus {
+				t.Fatalf("notice = %+v", got)
+			}
+			if followed {
+				t.Fatal("客户端跟随了重定向")
+			}
+		})
+	}
+}
+
+func TestEveryEndpointUsesControlledTimeout(t *testing.T) {
+	operations := []struct {
+		name string
+		call func(*Client) notice.Notice
+	}{
+		{"snapshot", func(client *Client) notice.Notice { return client.Snapshot().Problem }},
+		{"set mode", func(client *Client) notice.Notice { return client.SetMode("rule") }},
+		{"set tun", func(client *Client) notice.Notice { return client.SetTUN(true) }},
+		{"reload", func(client *Client) notice.Notice { return client.Reload() }},
+	}
+	for _, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				// 对带请求体的操作先读完 body，服务端才会观察客户端超时取消。
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+			})
+			client.HTTPClient.Timeout = 15 * time.Millisecond
+			client.ReloadTimeout = 15 * time.Millisecond
+			started := time.Now()
+			got := operation.call(client)
+			if got.Code() != notice.APITimeout || got.Severity() != notice.SeverityError {
+				t.Fatalf("notice = %+v, want timeout error", got)
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("受控超时耗时 %v", elapsed)
+			}
+		})
+	}
+}

@@ -1,12 +1,14 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"mihomo-tray/notice"
+	"mihomo-tray/state"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -127,5 +129,72 @@ func TestNormalizeBypassDomain(t *testing.T) {
 		if got := NormalizeBypassDomain(in); got != want {
 			t.Errorf("NormalizeBypassDomain(%q) = %q, 期望 %q", in, got, want)
 		}
+	}
+}
+
+func TestLoadKeepsRawControllerOnlyForExposureClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		controller string
+		secret     string
+		wantAddr   string
+		wantClass  Exposure
+		wantCode   state.WarningCode
+		wantLevel  notice.Severity
+	}{
+		{"omitted", "", "", "127.0.0.1:9090", ExposureLoopback, "", ""},
+		{"loopback", "127.0.0.1:9191", "SECRET-SENTINEL", "127.0.0.1:9191", ExposureLoopback, "", ""},
+		{"loopback no secret", "localhost:9192", "", "127.0.0.1:9192", ExposureLoopback, "", ""},
+		{"wildcard no secret", "0.0.0.0:9193", "", "127.0.0.1:9193", ExposureWildcard, state.WarningControllerExposedNoSecret, notice.SeverityError},
+		{"remote no secret", "192.168.50.20:9194", "", "127.0.0.1:9194", ExposureRemote, state.WarningControllerExposedNoSecret, notice.SeverityError},
+		{"wildcard secret", "0.0.0.0:9195", "SECRET-SENTINEL", "127.0.0.1:9195", ExposureWildcard, state.WarningControllerExposed, notice.SeverityWarning},
+		{"remote secret", "192.168.50.20:9196", "SECRET-SENTINEL", "127.0.0.1:9196", ExposureRemote, state.WarningControllerExposed, notice.SeverityWarning},
+		{"uncertain with secret", "RAW-HOST-SENTINEL:invalid", "SECRET-SENTINEL", "127.0.0.1:9090", ExposureUncertain, state.WarningControllerUncertain, notice.SeverityWarning},
+		{"uncertain without secret", "user:pass@RAW-HOST-SENTINEL", "", "127.0.0.1:9090", ExposureUncertain, state.WarningControllerUncertain, notice.SeverityWarning},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := "mixed-port: 7890\n"
+			if tc.controller != "" {
+				content += "external-controller: \"" + tc.controller + "\"\n"
+			}
+			if tc.secret != "" {
+				content += "secret: \"" + tc.secret + "\"\n"
+			}
+			cfg, failure := Load(writeTempConfig(t, content))
+			if failure.Valid() {
+				t.Fatalf("Load() 返回错误: %+v", failure)
+			}
+			if cfg.ControllerAddr != tc.wantAddr || cfg.ControllerExposure() != tc.wantClass {
+				t.Fatalf("addr/exposure = (%q, %q), want (%q, %q)", cfg.ControllerAddr, cfg.ControllerExposure(), tc.wantAddr, tc.wantClass)
+			}
+			warnings := cfg.ControllerWarnings()
+			if tc.wantCode == "" {
+				if len(warnings) != 0 {
+					t.Fatalf("warnings = %+v, want none", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 || warnings[0].Code != tc.wantCode || warnings[0].Severity != tc.wantLevel {
+				t.Fatalf("warnings = %+v, want code=%q severity=%v", warnings, tc.wantCode, tc.wantLevel)
+			}
+			serialized := fmt.Sprintf("%+v", warnings)
+			for _, forbidden := range []string{"RAW-HOST-SENTINEL", "SECRET-SENTINEL", "user:pass"} {
+				if strings.Contains(serialized, forbidden) {
+					t.Fatalf("原始值泄漏到告警: %q", serialized)
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultConfigHasNoExposureWarning(t *testing.T) {
+	cfg := Default()
+	if cfg.ControllerExposure() != ExposureLoopback || len(cfg.ControllerWarnings()) != 0 {
+		t.Fatalf("默认配置不应对外提示: exposure=%q warnings=%+v", cfg.ControllerExposure(), cfg.ControllerWarnings())
+	}
+	var nilConfig *Config
+	if nilConfig.ControllerExposure() != ExposureLoopback || nilConfig.ControllerWarnings() != nil {
+		t.Fatal("nil 配置应保守保持本机默认且无告警")
 	}
 }

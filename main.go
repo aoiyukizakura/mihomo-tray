@@ -80,6 +80,7 @@ func run(configPath string) {
 
 	client := mihomo.NewClient(cfg.ControllerAddr, cfg.Secret)
 	poll := state.NewPoller(nil, nil)
+	poll.SetConfigWarnings(cfg.ControllerWarnings())
 	kernel := newKernelAdapter(client, path)
 
 	ctrl := controller.New(controller.Options{
@@ -140,6 +141,7 @@ func (a *actions) ToggleProxy()        { a.ctrl.ToggleProxy() }
 func (a *actions) SetMode(mode string) { a.ctrl.SetMode(mode) }
 func (a *actions) ToggleTUN()          { a.ctrl.ToggleTUN() }
 func (a *actions) Reload()             { a.ctrl.Reload() }
+func (a *actions) RestartKernel()      { a.ctrl.RestartKernel() }
 func (a *actions) ToggleAutoStart()    { a.ctrl.ToggleAutoStart() }
 func (a *actions) CopyDiagnostics()    { a.ctrl.CopyDiagnostics() }
 func (a *actions) ClearIssue(key state.IssueKey) {

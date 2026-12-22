@@ -116,7 +116,7 @@ func TestRenderLinesPreservesAllCategoriesInPriorityOrder(t *testing.T) {
 	for _, line := range got {
 		joined += line.text + "\n"
 	}
-	for _, want := range []string{"重载配置失败", "系统代理已开启（端口 7890）", "mihomo 未运行", "未设置 secret", "正在重载配置", "内核状态未知 · 模式未知"} {
+	for _, want := range []string{"重载配置失败", "系统代理已开启（端口 7890）", "内核未运行", "未设置 secret", "正在重载配置", "内核状态未知 · 模式未知"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("lines %q 缺少 %q", joined, want)
 		}
@@ -457,6 +457,7 @@ func (a *fakeActions) ToggleProxy()        { a.events <- actionEvent{name: "prox
 func (a *fakeActions) SetMode(mode string) { a.events <- actionEvent{name: "mode", mode: mode} }
 func (a *fakeActions) ToggleTUN()          { a.events <- actionEvent{name: "tun"} }
 func (a *fakeActions) Reload()             { a.events <- actionEvent{name: "reload"} }
+func (a *fakeActions) RestartKernel()      { a.events <- actionEvent{name: "restart"} }
 func (a *fakeActions) ToggleAutoStart()    { a.events <- actionEvent{name: "autostart"} }
 func (a *fakeActions) CopyDiagnostics()    { a.events <- actionEvent{name: "copyDiagnostics"} }
 func (a *fakeActions) ClearIssue(key state.IssueKey) {
@@ -496,7 +497,7 @@ func TestMenuApplyUsesStableOrderedRowsAndAvoidsFlicker(t *testing.T) {
 	if len(titles) < 6 {
 		t.Fatalf("visible titles = %v", titles)
 	}
-	if !strings.Contains(titles[0], "系统代理已开但 mihomo 未运行") ||
+	if !strings.Contains(titles[0], "系统代理已开启，但内核未运行") ||
 		!strings.Contains(titles[1], "未设置 secret") ||
 		!strings.Contains(titles[2], "重载配置失败") ||
 		titles[3] != "正在重载配置…" ||
@@ -563,7 +564,7 @@ func TestMenuClearIssueClickOnlyTargetsClickedKey(t *testing.T) {
 		t.Fatal("无关 config 问题不应消失")
 	}
 	visible := strings.Join(backend.visibleTitles(), "\n")
-	if !strings.Contains(visible, "mihomo 未运行") || !strings.Contains(visible, "未设置 secret") || !strings.Contains(visible, notice.New(notice.ConfigInvalidYAML).Text()) {
+	if !strings.Contains(visible, "内核未运行") || !strings.Contains(visible, "未设置 secret") || !strings.Contains(visible, notice.New(notice.ConfigInvalidYAML).Text()) {
 		t.Fatalf("清除 D1 误伤其他类别: %s", visible)
 	}
 }
@@ -594,5 +595,110 @@ func TestMenuActionClicksDispatchOnce(t *testing.T) {
 		if got := receiveAction(t, actions); got != step.want {
 			t.Fatalf("%s click = %+v, want %+v", step.id, got, step.want)
 		}
+	}
+}
+
+func TestRestartActionOnlyVisibleForRepairableStates(t *testing.T) {
+	backend := &fakeBackend{}
+	actions := newFakeActions()
+	m := newWithBackend(actions, "test-version", backend)
+	m.Build()
+	restart := m.actionSlots[actionRestart].item.(*fakeItem)
+	if initial := restart.snapshot(); initial.shown {
+		t.Fatalf("初始未知状态不应显示重启内核: %+v", initial)
+	}
+
+	repair := func() state.ViewModel {
+		view := healthyView()
+		view.Facts.SystemProxy = true
+		view.Facts.Kernel.API.Health = domain.APIUnresponsive
+		return view
+	}
+	cases := []struct {
+		name   string
+		mutate func(*state.ViewModel)
+		want   bool
+	}{
+		{"managed kernel unresponsive with proxy on", func(*state.ViewModel) {}, true},
+		{"absent kernel with proxy on", func(view *state.ViewModel) {
+			view.Facts.Kernel.Process = domain.ProcessObservation{State: domain.ProcessAbsent}
+			view.Facts.Kernel.API = domain.UncheckedAPI()
+		}, true},
+		{"healthy managed kernel", func(view *state.ViewModel) {
+			view.Facts.Kernel.API.Health = domain.APIUsable
+		}, false},
+		{"unowned process", func(view *state.ViewModel) {
+			view.Facts.Kernel.Process = domain.ProcessObservation{State: domain.ProcessPresentUnowned}
+			view.Facts.Kernel.API = domain.UncheckedAPI()
+		}, false},
+		{"unknown process", func(view *state.ViewModel) {
+			view.Facts.Kernel.Process = domain.ProcessObservation{}
+			view.Facts.Kernel.API = domain.UncheckedAPI()
+		}, false},
+		{"api auth failed", func(view *state.ViewModel) {
+			view.Facts.Kernel.API.Health = domain.APIAuthFailed
+		}, false},
+		{"system proxy off", func(view *state.ViewModel) {
+			view.Facts.SystemProxy = false
+		}, false},
+		{"restart already in progress", func(view *state.ViewModel) {
+			view.Operation = domain.OpRestartingKernel
+		}, false},
+		{"reload in progress", func(view *state.ViewModel) {
+			view.Operation = domain.OpReloading
+		}, false},
+		{"exiting", func(view *state.ViewModel) {
+			view.Operation = domain.OpExiting
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := repair()
+			tc.mutate(&view)
+			m.Apply(view)
+			got := restart.snapshot()
+			if got.shown != tc.want {
+				t.Fatalf("restart shown = %v, want %v; state=%+v", got.shown, tc.want, got)
+			}
+			if tc.want && !got.enabled {
+				t.Fatalf("可用的重启内核却处于禁用态: %+v", got)
+			}
+			if tc.want && got.title != "重启内核" {
+				t.Fatalf("restart title = %q", got.title)
+			}
+		})
+	}
+}
+
+func TestRestartActionHidesAgainAndDispatchesOneClick(t *testing.T) {
+	backend := &fakeBackend{}
+	actions := newFakeActions()
+	m := newWithBackend(actions, "test-version", backend)
+	m.Build()
+	restart := m.actionSlots[actionRestart].item.(*fakeItem)
+
+	repair := healthyView()
+	repair.Facts.SystemProxy = true
+	repair.Facts.Kernel.API.Health = domain.APIUnresponsive
+	m.Apply(repair)
+	if got := restart.snapshot(); !got.shown || !got.enabled {
+		t.Fatalf("修复路径应可用: %+v", got)
+	}
+
+	m.Apply(healthyView())
+	if got := restart.snapshot(); got.shown {
+		t.Fatalf("恢复健康或代理关闭后重启入口应再次隐藏: %+v", got)
+	}
+
+	m.Apply(repair)
+	restart.Click()
+	event := receiveAction(t, actions)
+	if event.name != "restart" {
+		t.Fatalf("restart click = %+v", event)
+	}
+	select {
+	case extra := <-actions.events:
+		t.Fatalf("单次点击不应重复派发: %+v", extra)
+	default:
 	}
 }

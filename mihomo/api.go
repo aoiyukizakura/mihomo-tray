@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"mihomo-tray/domain"
+	"mihomo-tray/internal/loopback"
 	"mihomo-tray/notice"
 )
 
@@ -30,13 +32,13 @@ type Client struct {
 	HTTPClient *http.Client
 	// Now 是观测时间接缝；为空时使用系统时钟。
 	Now func() time.Time
+	// ReloadTimeout 是单次重载请求的上限；零值使用默认 30 秒。
+	ReloadTimeout time.Duration
 }
 
 // NewClient 创建客户端。addr 形如 "127.0.0.1:9090"，secret 可为空。
 func NewClient(addr, secret string) *Client {
-	if addr == "" {
-		addr = "127.0.0.1:9090"
-	}
+	addr, _ = loopback.Normalize(addr)
 	return &Client{
 		BaseURL: "http://" + addr,
 		Secret:  secret,
@@ -59,6 +61,9 @@ func (c *Client) newRequest(method, path string, body []byte) (*http.Request, er
 	if err != nil {
 		return nil, err
 	}
+	if !isLoopbackTarget(req) {
+		return nil, errors.New("mihomo api only allows loopback http")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -66,6 +71,14 @@ func (c *Client) newRequest(method, path string, body []byte) (*http.Request, er
 		req.Header.Set("Authorization", "Bearer "+c.Secret)
 	}
 	return req, nil
+}
+
+// isLoopbackTarget 在附加任何凭据之前拒绝非环回目标，也不允许 URL 内嵌凭据。
+func isLoopbackTarget(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.URL.User != nil {
+		return false
+	}
+	return strings.EqualFold(req.URL.Scheme, "http") && loopback.IsLoopbackHost(req.URL.Hostname())
 }
 
 // httpClient 返回拒绝重定向的副本，避免把凭据或任何写方法带到别的主机。
@@ -231,5 +244,9 @@ func (c *Client) SetTUN(enable bool) notice.Notice {
 //  1. PUT /configs 会强制解析请求体，空 body 被判为非法，必须发送空 JSON 对象；
 //  2. 重载会同步重新解析整份配置，实测耗时超过 2 秒，使用更宽的有界超时。
 func (c *Client) Reload() notice.Notice {
-	return c.do(http.MethodPut, "/configs?force=true", []byte("{}"), reloadTimeout)
+	timeout := c.ReloadTimeout
+	if timeout <= 0 {
+		timeout = reloadTimeout
+	}
+	return c.do(http.MethodPut, "/configs?force=true", []byte("{}"), timeout)
 }

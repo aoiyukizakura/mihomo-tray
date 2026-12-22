@@ -14,6 +14,7 @@ type Actions interface {
 	SetMode(mode string)
 	ToggleTUN()
 	Reload()
+	RestartKernel()
 	ToggleAutoStart()
 	CopyDiagnostics()
 	ClearIssue(key state.IssueKey)
@@ -132,15 +133,19 @@ func (m *Menu) Build() {
 	for _, action := range renderActions(state.ViewModel{}) {
 		initial[action.id] = action
 	}
-	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionDiagnostics} {
+	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionRestart, actionAutoStart, actionDiagnostics} {
 		view := initial[id]
 		item := m.backend.AddItem(view.text, view.tooltip, view.checkable, view.checked)
+		shown := id != actionRestart
+		if !shown {
+			item.Hide()
+		}
 		m.actionSlots[id] = &menuSlot{
 			id:      string(id),
 			item:    item,
 			title:   view.text,
 			tooltip: view.tooltip,
-			shown:   true,
+			shown:   shown,
 			enabled: true,
 		}
 		if id == actionProxy || id == actionDirect {
@@ -210,6 +215,9 @@ func (m *Menu) Apply(s state.ViewModel) {
 		slot.setTitle(view.text)
 		slot.setTooltip(view.tooltip)
 		slot.setEnabled(view.enabled)
+		if view.id == actionRestart {
+			slot.setShown(view.enabled)
+		}
 		if view.checkable {
 			slot.setChecked(view.checked)
 		}
@@ -234,6 +242,8 @@ func (m *Menu) handleClicks() {
 			m.actions.ToggleTUN()
 		case <-m.actionSlots[actionReload].item.Clicked():
 			m.actions.Reload()
+		case <-m.actionSlots[actionRestart].item.Clicked():
+			m.actions.RestartKernel()
 		case <-m.actionSlots[actionAutoStart].item.Clicked():
 			m.actions.ToggleAutoStart()
 		case <-m.actionSlots[actionDiagnostics].item.Clicked():
@@ -306,15 +316,15 @@ func riskLabel(code state.RiskCode) string {
 	case state.RiskExitIncomplete:
 		return "退出清理未完成"
 	case state.RiskProxyExternalKernel:
-		return "检测到非本应用管理的 mihomo；请手动关闭系统代理"
+		return "检测到未受管的外部 mihomo；请关闭系统代理，需要内核时先手动处理外部内核"
 	case state.RiskProxyAuthFailed:
-		return "控制 API 鉴权失败；系统代理仍指向 mihomo"
+		return "系统代理已开启，但 API 鉴权失败；请核对 secret、控制器地址或访问权限"
 	case state.RiskProxyKernelDown:
-		return "系统代理已开但 mihomo 未运行；请关闭系统代理"
+		return "系统代理已开启，但内核未运行；请关闭系统代理或重启内核"
 	case state.RiskProxyKernelUnresponsive:
-		return "mihomo 无响应，系统代理仍指向它"
+		return "系统代理已开启，但内核无响应；请关闭系统代理或重启内核"
 	case state.RiskProxyKernelUnknown:
-		return "无法确认 mihomo 状态，系统代理仍指向它"
+		return "无法确认内核是否运行或 API 是否可用；请先关闭系统代理"
 	default:
 		return "检测到未识别的断网风险"
 	}
@@ -323,11 +333,11 @@ func riskLabel(code state.RiskCode) string {
 func warningLabel(code state.WarningCode) string {
 	switch code {
 	case state.WarningControllerExposedNoSecret:
-		return "控制 API 可能暴露且未设置 secret"
+		return "控制 API 可能对外暴露且未设置 secret；请仅监听本机或配置 secret 与防火墙"
 	case state.WarningControllerExposed:
-		return "控制 API 可能监听外部地址，请确认 secret 与防火墙"
+		return "控制 API 可能对外暴露；已设置 secret，但 HTTP 明文传输仍需核对监听地址与防火墙"
 	case state.WarningControllerUncertain:
-		return "无法确认控制 API 是否仅监听本机"
+		return "无法确认控制 API 是否仅监听本机；请核对控制器地址，不会把凭据发往远端"
 	default:
 		return "检测到未识别的配置安全提示"
 	}

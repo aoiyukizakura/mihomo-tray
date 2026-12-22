@@ -388,27 +388,34 @@ func (c *Controller) toggleTUN() {
 	c.poll.Trigger()
 }
 
-// Reload 是异步菜单入口：先发布 Reloading，再由一次性后台任务执行 HTTP。
-func (c *Controller) Reload() { go c.reload() }
-
-func (c *Controller) reload() {
+// Reload 是异步菜单入口：先原子发布 Reloading，再由一次性后台任务执行 HTTP。
+func (c *Controller) Reload() {
 	if c.exiting.Load() {
-		return
-	}
-	obs := c.kernel.Observe()
-	if !kernelWritable(obs) {
-		c.poll.ReportError(state.IssueReload, requireWritable(obs))
-		c.poll.Trigger()
 		return
 	}
 	token, ok := c.poll.TryBeginOperation(domain.OpReloading)
 	if !ok {
 		return
 	}
-	c.runReload(token)
+	go c.runReload(token)
 }
 
 func (c *Controller) runReload(token uint64) {
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	obs := c.kernel.Observe()
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	if !kernelWritable(obs) {
+		if !c.poll.EndOperation(token) {
+			return
+		}
+		c.poll.ReportError(state.IssueReload, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
 	failure := c.kernel.Reload()
 	if !c.poll.IsCurrent(token) {
 		return
@@ -422,26 +429,119 @@ func (c *Controller) runReload(token uint64) {
 		case notice.APIAuthFailed:
 			mapped = failure
 		}
-		c.poll.EndOperation(token)
+		if !c.poll.EndOperation(token) {
+			return
+		}
 		c.poll.ReportError(state.IssueReload, mapped)
 		c.poll.Trigger()
 		return
 	}
 
 	// HTTP 2xx 只表示请求被接受；恢复可操作态和成功提示前必须由新观测确认健康。
-	obs := c.kernel.Observe()
+	fresh := c.kernel.Observe()
 	if !c.poll.IsCurrent(token) {
 		return
 	}
-	c.poll.EndOperation(token)
-	if obs.API.Health != domain.APIUsable || obs.Process.State != domain.ProcessPresentManaged {
+	if !c.poll.EndOperation(token) {
+		return
+	}
+	if fresh.API.Health != domain.APIUsable || fresh.Process.State != domain.ProcessPresentManaged {
 		mapped := notice.New(notice.ReloadFailed)
-		if obs.API.Problem.Valid() && obs.API.Health == domain.APIAuthFailed {
-			mapped = obs.API.Problem
+		if fresh.API.Problem.Valid() && fresh.API.Health == domain.APIAuthFailed {
+			mapped = fresh.API.Problem
 		}
 		c.poll.ReportError(state.IssueReload, mapped)
 	} else {
 		c.poll.ReportSuccess(state.IssueReload, notice.New(notice.Reloaded))
+	}
+	c.poll.Trigger()
+}
+
+// RestartKernel 是 D5 的显式修复动作。只有用户点击或调用方显式触发才会执行，
+// 不接入任何自动重启循环，也不接管外部或状态未知的内核。
+//
+// 先根据最近一次已确认的快照占用操作槽，保证慢观察期间界面立即进入启动/重启态；
+// 后台仍需重新观察，不能用可能过时的快照去 Stop/Start 一个已变化或未知的进程。
+func (c *Controller) RestartKernel() {
+	if c.exiting.Load() {
+		return
+	}
+	snap := c.poll.Snapshot()
+	if snap.Operation != domain.OpIdle {
+		// 重载、模式、TUN、启停等共享唯一内核操作槽；在途时忽略重复或冲突请求。
+		return
+	}
+	obs := snap.Facts.Kernel
+	if obs.Process.State != domain.ProcessAbsent &&
+		(obs.Process.State != domain.ProcessPresentManaged || obs.API.Health == domain.APIAuthFailed) {
+		c.poll.ReportError(state.IssueKernelRestart, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+	op := domain.OpRestartingKernel
+	if obs.Process.State == domain.ProcessAbsent {
+		// 内核不在时“重启”复用启动路径，不另造入口。
+		op = domain.OpStartingKernel
+	}
+	token, ok := c.poll.TryBeginOperation(op)
+	if !ok {
+		return
+	}
+	go c.restartKernel(token)
+}
+
+func (c *Controller) restartKernel(token uint64) {
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	obs := c.kernel.Observe()
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	if obs.Process.State == domain.ProcessPresentUnowned ||
+		obs.Process.State == domain.ProcessUnknown ||
+		obs.Process.State == "" || obs.API.Health == domain.APIAuthFailed {
+		if !c.poll.EndOperation(token) {
+			return
+		}
+		c.poll.ReportError(state.IssueKernelRestart, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+
+	// 权威观察可能发现快照之后的进程变化，据实更新进行态后再操作。
+	if obs.Process.State == domain.ProcessAbsent {
+		if !c.poll.TransitionOperation(token, domain.OpStartingKernel) {
+			return
+		}
+	} else if obs.Process.State == domain.ProcessPresentManaged {
+		if !c.poll.TransitionOperation(token, domain.OpRestartingKernel) {
+			return
+		}
+	}
+
+	ready := false
+	if obs.Process.State == domain.ProcessAbsent {
+		ready, _ = c.startAndWait(token)
+	} else {
+		if stopFailure := c.kernel.Stop(); stopFailure.Valid() {
+			ready = false
+		} else if !c.poll.IsCurrent(token) {
+			return
+		} else {
+			ready, _ = c.startAndWait(token)
+		}
+	}
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	if !c.poll.EndOperation(token) {
+		return
+	}
+	if ready {
+		c.poll.ReportSuccess(state.IssueKernelRestart, notice.New(notice.KernelRestarted))
+	} else {
+		c.poll.ReportError(state.IssueKernelRestart, notice.New(notice.KernelRestartFailed))
 	}
 	c.poll.Trigger()
 }

@@ -24,11 +24,15 @@ type fakeKernel struct {
 	startReady      bool
 	readyAfterViews int
 	observeCalls    int
+	startCalls      int
+	stopCalls       int
+	reloadCalls     int
 	started         bool
 	stopped         bool
 	reloaded        bool
 	lastMode        string
 	lastTun         bool
+	beforeObserve   func()
 
 	reloadStarted chan struct{}
 	releaseReload chan struct{}
@@ -40,6 +44,7 @@ func (f *fakeKernel) Start() notice.Notice {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started = true
+	f.startCalls++
 	if f.startNotice.Valid() {
 		return f.startNotice
 	}
@@ -56,6 +61,7 @@ func (f *fakeKernel) Stop() notice.Notice {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopped = true
+	f.stopCalls++
 	if f.shutdownSeq != nil {
 		*f.shutdownSeq = append(*f.shutdownSeq, "kernel")
 	}
@@ -70,6 +76,12 @@ func (f *fakeKernel) Stop() notice.Notice {
 }
 
 func (f *fakeKernel) Observe() domain.KernelObservation {
+	f.mu.Lock()
+	hook := f.beforeObserve
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.observeCalls++
@@ -103,6 +115,7 @@ func (f *fakeKernel) SetTUN(enable bool) notice.Notice {
 func (f *fakeKernel) Reload() notice.Notice {
 	f.mu.Lock()
 	f.reloaded = true
+	f.reloadCalls++
 	started, release := f.reloadStarted, f.releaseReload
 	failure := f.reloadNotice
 	f.mu.Unlock()
@@ -122,6 +135,12 @@ func (f *fakeKernel) observeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.observeCalls
+}
+
+func (f *fakeKernel) callCounts() (starts, stops, reloads int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startCalls, f.stopCalls, f.reloadCalls
 }
 
 func (f *fakeKernel) flags() (started, stopped, reloaded bool, lastMode string, lastTun bool) {
