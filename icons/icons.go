@@ -47,9 +47,9 @@ func Generate(c color.RGBA) []byte {
 	var buf bytes.Buffer
 
 	// ICO header
-	writeLE(&buf, uint16(0))           // reserved
-	writeLE(&buf, uint16(1))           // type: ICO
-	writeLE(&buf, uint16(len(sizes)))  // image count
+	writeLE(&buf, uint16(0))          // reserved
+	writeLE(&buf, uint16(1))          // type: ICO
+	writeLE(&buf, uint16(len(sizes))) // image count
 
 	// Directory entries
 	for i, img := range images {
@@ -98,17 +98,17 @@ func generateDIB(width, height int, c color.RGBA) []byte {
 	// All zeros = fully opaque (no transparency).
 
 	// BITMAPINFOHEADER (40 bytes)
-	writeLE(&buf, uint32(40))                        // biSize
-	writeLE(&buf, int32(width))                      // biWidth
-	writeLE(&buf, int32(height*2))                   // biHeight (×2: image + AND mask)
-	writeLE(&buf, uint16(1))                         // biPlanes
-	writeLE(&buf, uint16(32))                        // biBitCount
-	writeLE(&buf, uint32(0))                         // biCompression: BI_RGB
-	writeLE(&buf, uint32(len(pixelData)))            // biSizeImage
-	writeLE(&buf, int32(2835))                       // biXPelsPerMeter (~72 DPI)
-	writeLE(&buf, int32(2835))                       // biYPelsPerMeter (~72 DPI)
-	writeLE(&buf, uint32(0))                         // biClrUsed
-	writeLE(&buf, uint32(0))                         // biClrImportant
+	writeLE(&buf, uint32(40))             // biSize
+	writeLE(&buf, int32(width))           // biWidth
+	writeLE(&buf, int32(height*2))        // biHeight (×2: image + AND mask)
+	writeLE(&buf, uint16(1))              // biPlanes
+	writeLE(&buf, uint16(32))             // biBitCount
+	writeLE(&buf, uint32(0))              // biCompression: BI_RGB
+	writeLE(&buf, uint32(len(pixelData))) // biSizeImage
+	writeLE(&buf, int32(2835))            // biXPelsPerMeter (~72 DPI)
+	writeLE(&buf, int32(2835))            // biYPelsPerMeter (~72 DPI)
+	writeLE(&buf, uint32(0))              // biClrUsed
+	writeLE(&buf, uint32(0))              // biClrImportant
 
 	buf.Write(pixelData)
 	buf.Write(andMask)

@@ -6,194 +6,141 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
-// Client communicates with the mihomo REST API.
+// requestTimeout 是单次 API 调用的上限。
+const requestTimeout = 2 * time.Second
+
+// Client 是与 mihomo REST API 通信的客户端。
 type Client struct {
 	BaseURL    string
+	Secret     string
 	HTTPClient *http.Client
 }
 
-// NewClient creates a Client for the given controller port.
-func NewClient(port int) *Client {
+// NewClient 创建客户端。addr 形如 "127.0.0.1:9090"，secret 可为空。
+func NewClient(addr, secret string) *Client {
+	if addr == "" {
+		addr = "127.0.0.1:9090"
+	}
 	return &Client{
-		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
+		BaseURL: "http://" + addr,
+		Secret:  secret,
 		HTTPClient: &http.Client{
-			Timeout: 2 * time.Second,
+			Timeout: requestTimeout,
 		},
 	}
 }
 
-// IsAlive checks whether the mihomo API is reachable by hitting GET /version.
-func (c *Client) IsAlive() bool {
-	resp, err := c.HTTPClient.Get(c.BaseURL + "/version")
-	if err != nil {
-		return false
+// newRequest 构造请求，并统一附加鉴权头。
+func (c *Client) newRequest(method, path string, body []byte) (*http.Request, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	req, err := http.NewRequest(method, c.BaseURL+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Secret)
+	}
+	return req, nil
 }
 
-// GetMode returns the current proxy mode ("rule", "global", "direct", or "unknown").
-func (c *Client) GetMode() string {
-	type configResponse struct {
-		Mode string `json:"mode"`
+// do 执行写操作并归一化错误信息。
+func (c *Client) do(method, path string, body []byte, action string) error {
+	req, err := c.newRequest(method, path, body)
+	if err != nil {
+		return fmt.Errorf("%s失败: 创建请求失败: %w", action, err)
 	}
 
-	resp, err := c.HTTPClient.Get(c.BaseURL + "/configs")
+	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return "unknown"
+		return fmt.Errorf("%s失败: API 请求失败: %w", action, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+
+	respBody, _ := io.ReadAll(resp.Body)
+	return fmt.Errorf("%s失败 (状态码 %d): %s", action, resp.StatusCode, strings.TrimSpace(string(respBody)))
+}
+
+// configResponse 只取快照需要的字段。
+type configResponse struct {
+	Mode string `json:"mode"`
+	Tun  struct {
+		Enable bool `json:"enable"`
+	} `json:"tun"`
+}
+
+// Snapshot 用一次 GET /configs 同时得到存活状态、代理模式与 TUN 状态。
+func (c *Client) Snapshot() (alive bool, mode string, tun bool) {
+	req, err := c.newRequest(http.MethodGet, "/configs", nil)
+	if err != nil {
+		return false, "unknown", false
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return false, "unknown", false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "unknown"
+		return false, "unknown", false
 	}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "unknown"
+	var cfg configResponse
+	if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+		return false, "unknown", false
 	}
 
-	var cr configResponse
-	if err := json.Unmarshal(body, &cr); err != nil {
-		return "unknown"
+	mode = cfg.Mode
+	if mode == "" {
+		mode = "unknown"
 	}
-
-	if cr.Mode != "" {
-		return cr.Mode
-	}
-	return "unknown"
+	return true, mode, cfg.Tun.Enable
 }
 
-// SetMode switches the proxy mode. mode should be "rule", "global", or "direct".
+var validModes = map[string]bool{
+	"rule":   true,
+	"global": true,
+	"direct": true,
+}
+
+// SetMode 切换代理模式，仅接受 rule/global/direct。
 func (c *Client) SetMode(mode string) error {
-	payload := map[string]string{"mode": mode}
-	body, err := json.Marshal(payload)
+	if !validModes[mode] {
+		return fmt.Errorf("未知代理模式: %q", mode)
+	}
+	body, err := json.Marshal(map[string]string{"mode": mode})
 	if err != nil {
-		return fmt.Errorf("序列化请求失败: %w", err)
+		return fmt.Errorf("切换代理模式失败: 序列化请求失败: %w", err)
 	}
-
-	req, err := http.NewRequest(http.MethodPatch, c.BaseURL+"/configs", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("创建请求失败: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("API 请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API 返回错误 (状态码 %d): %s", resp.StatusCode, string(respBody))
-	}
-
-	return nil
+	return c.do(http.MethodPatch, "/configs", body, "切换代理模式")
 }
 
-// SetTUN enables or disables the TUN stack on the mihomo kernel.
+// SetTUN 开启或关闭 TUN。
 func (c *Client) SetTUN(enable bool) error {
-	payload := map[string]interface{}{
-		"tun": map[string]interface{}{
-			"enable": enable,
-		},
-	}
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(map[string]interface{}{
+		"tun": map[string]interface{}{"enable": enable},
+	})
 	if err != nil {
-		return fmt.Errorf("序列化请求失败: %w", err)
+		return fmt.Errorf("切换 TUN 失败: 序列化请求失败: %w", err)
 	}
-
-	req, err := http.NewRequest(http.MethodPatch, c.BaseURL+"/configs", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("创建请求失败: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("TUN 切换请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("TUN 切换失败 (状态码 %d): %s", resp.StatusCode, string(respBody))
-	}
-
-	return nil
+	return c.do(http.MethodPatch, "/configs", body, "切换 TUN")
 }
 
-// ReloadConfig triggers a config reload on the mihomo kernel.
-func (c *Client) ReloadConfig() error {
-	req, err := http.NewRequest(http.MethodPut, c.BaseURL+"/configs?force=true", nil)
-	if err != nil {
-		return fmt.Errorf("创建请求失败: %w", err)
-	}
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("重载配置请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("重载配置失败 (状态码 %d): %s", resp.StatusCode, string(respBody))
-	}
-
-	return nil
-}
-
-// HasTUN checks whether TUN mode is enabled by examining the /configs response
-// for a tun stack entry.
-func (c *Client) HasTUN() bool {
-	resp, err := c.HTTPClient.Get(c.BaseURL + "/configs")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return false
-	}
-
-	// Look for "tun" in the mode or as a tun key in the response.
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return false
-	}
-
-	// Check if mode contains "tun"
-	if mode, ok := raw["mode"].(string); ok && mode == "tun" {
-		return true
-	}
-
-	// Check for tun configuration at top level
-	if tun, ok := raw["tun"]; ok && tun != nil {
-		if tunMap, ok := tun.(map[string]interface{}); ok {
-			if enable, ok := tunMap["enable"]; ok {
-				if b, ok := enable.(bool); ok && b {
-					return true
-				}
-			}
-			// If "tun" key exists and has no explicit "enable: false", assume enabled
-			if _, hasEnable := tunMap["enable"]; !hasEnable {
-				return true
-			}
-		} else {
-			// tun key exists with non-map value — assume enabled
-			return true
-		}
-	}
-
-	return false
+// Reload 触发 mihomo 重载 config.yaml。
+func (c *Client) Reload() error {
+	return c.do(http.MethodPut, "/configs?force=true", nil, "重载配置")
 }

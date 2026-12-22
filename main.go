@@ -1,133 +1,238 @@
 package main
 
 import (
-	"fmt"
+	"errors"
+	"flag"
 	"os"
-	"syscall"
-	"unsafe"
+	"sync"
+	"time"
 
 	"github.com/getlantern/systray"
+	"golang.org/x/sys/windows"
 
+	"mihomo-tray/autostart"
 	"mihomo-tray/config"
+	"mihomo-tray/controller"
+	"mihomo-tray/icons"
 	"mihomo-tray/menu"
 	"mihomo-tray/mihomo"
 	"mihomo-tray/state"
+	"mihomo-tray/sysproxy"
 )
 
-var (
-	shell32        = syscall.NewLazyDLL("shell32.dll")
-	procShellExecW = shell32.NewProc("ShellExecuteW")
-)
+// pollInterval 是状态轮询周期。
+const pollInterval = 5 * time.Second
 
-const (
-	SW_HIDE = 0
-)
+// mutexName 用于单实例检测。使用 Global 命名空间，跨登录会话也有效。
+const mutexName = `Global\mihomo-tray`
 
 func main() {
-	// If not running as admin, re-launch with elevation.
-	if !isAdmin() {
-		relaunchAsAdmin()
+	configPath := flag.String("config", "",
+		"mihomo 配置文件路径（默认 %USERPROFILE%\\.config\\mihomo\\config.yaml，也可用环境变量 MIHOMO_CONFIG 指定）")
+	flag.Parse()
+
+	// 已有一个实例在跑时直接退出，避免弹出多余的 UAC 提示。
+	if instanceRunning() {
+		showInfo("mihomo-tray", "mihomo-tray 已在运行，请使用系统托盘图标。")
 		return
 	}
 
-	// Load configuration (always succeeds — uses defaults on error).
-	cfg := config.Load()
-
-	// Track startup errors for the tooltip.
-	var startupErr string
-
-	// Ensure mihomo is running.
-	if !mihomo.IsRunning() {
-		if err := mihomo.Start(); err != nil {
-			startupErr = err.Error()
-		}
+	if !isElevated() {
+		relaunchElevated(*configPath)
+		return
 	}
 
-	// Create API client.
-	client := mihomo.NewClient(cfg.ControllerPort)
-
-	// Get our own path for auto-start registration.
-	exePath := menu.GetExePath()
-
-	// Start systray. onReady is called on a background goroutine;
-	// onExit is called when systray.Quit() is invoked.
-	systray.Run(
-		func() { onReady(cfg, client, exePath, startupErr) },
-		func() { onExit() },
-	)
-}
-
-func onReady(cfg *config.Config, client *mihomo.Client, exePath string, startupErr string) {
-	// Set initial tooltip.
-	systray.SetTooltip("Mihomo Tray")
-
-	// Build the menu.
-	mi := menu.Build(client, cfg.MixedPort, cfg.FakeIPFilter, exePath)
-
-	// Start state poller.
-	poller := state.NewPoller(client)
-	poller.Start()
-
-	// Subscribe to state changes and refresh the menu.
-	stateCh := poller.Subscribe()
-	// Do an immediate refresh with the initial state.
-	menu.Refresh(mi, poller.GetState(), exePath)
-
-	go func() {
-		for s := range stateCh {
-			menu.Refresh(mi, s, exePath)
-		}
-	}()
-
-	// Surface any startup or config errors in the tooltip.
-	tip := "Mihomo Tray"
-	if startupErr != "" {
-		tip += " - ⚠ " + startupErr
-	} else if cfg.ConfigError != "" {
-		tip += " - ⚠ " + cfg.ConfigError
+	mutex, ok := acquireInstance()
+	if !ok {
+		return
 	}
-	systray.SetTooltip(tip)
+	defer windows.CloseHandle(mutex)
+
+	run(*configPath)
 }
 
-func onExit() {
-	// Cleanup is minimal — mihomo keeps running unless user chose "退出并停止".
-	// The polling goroutine will stop when the process exits.
+// run 是提权后的主流程。
+func run(configPath string) {
+	path, _ := config.ResolvePath(configPath)
+	cfg, cfgErr := config.Load(path)
+
+	client := mihomo.NewClient(cfg.ControllerAddr, cfg.Secret)
+	poll := state.NewPoller(nil, nil)
+
+	ctrl := controller.New(controller.Options{
+		Kernel:      kernelAdapter{client: client, configPath: path},
+		SystemProxy: sysproxy.Ops{},
+		AutoStart:   autostart.Ops{},
+		Notifier:    pollNotifier{poll: poll},
+		Poll:        poll,
+		Bypass:      cfg.FakeIPFilter,
+		MixedPort:   cfg.MixedPort,
+		ExePath:     executablePath(),
+	})
+
+	// 退出路径有两条（菜单 Quit 与 systray.Quit 回调），用 Once 保证只清理一次。
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(ctrl.Shutdown)
+	}
+
+	m := menu.New(&actions{ctrl: ctrl, shutdown: shutdown})
+
+	systray.Run(func() {
+		systray.SetIcon(icons.Gray)
+		m.Build()
+		poll.SetHandler(func(s state.AppState) {
+			m.Apply(s)
+			systray.SetIcon(iconFor(s))
+		})
+
+		if cfgErr != nil {
+			ctrl.ReportError(cfgErr)
+		}
+
+		go ctrl.InitialState()
+		go poll.Start(pollInterval)
+	}, func() {
+		shutdown()
+	})
 }
 
-// isAdmin checks whether the current process is running with administrator
-// privileges by trying to open \\.\PHYSICALDRIVE0, which requires admin rights.
-func isAdmin() bool {
-	f, err := os.Open(`\\.\PHYSICALDRIVE0`)
+// actions 把菜单点击接到 controller，并负责退出。
+type actions struct {
+	ctrl     *controller.Controller
+	shutdown func()
+	quitOnce sync.Once
+}
+
+func (a *actions) ToggleProxy()        { a.ctrl.ToggleProxy() }
+func (a *actions) SetMode(mode string) { a.ctrl.SetMode(mode) }
+func (a *actions) ToggleTUN()          { a.ctrl.ToggleTUN() }
+func (a *actions) Reload()             { a.ctrl.Reload() }
+func (a *actions) ToggleAutoStart()    { a.ctrl.ToggleAutoStart() }
+
+func (a *actions) Quit() {
+	a.quitOnce.Do(func() {
+		a.shutdown()
+		systray.Quit()
+	})
+}
+
+// kernelAdapter 把 mihomo 包适配成 controller.Kernel。
+type kernelAdapter struct {
+	client     *mihomo.Client
+	configPath string
+}
+
+func (k kernelAdapter) Start() error                   { return mihomo.Start(k.configPath) }
+func (k kernelAdapter) Stop() error                    { return mihomo.Stop() }
+func (k kernelAdapter) Running() bool                  { return mihomo.IsRunning() }
+func (k kernelAdapter) SetMode(mode string) error      { return k.client.SetMode(mode) }
+func (k kernelAdapter) SetTUN(enable bool) error       { return k.client.SetTUN(enable) }
+func (k kernelAdapter) Reload() error                  { return k.client.Reload() }
+func (k kernelAdapter) Snapshot() (bool, string, bool) { return k.client.Snapshot() }
+
+// pollNotifier 把 controller 的反馈写回状态轮询器，由菜单显示。
+type pollNotifier struct {
+	poll *state.Poller
+}
+
+func (n pollNotifier) Notify(msg string, isError bool) { n.poll.Notify(msg, isError) }
+
+// iconFor 根据状态选择托盘图标。
+func iconFor(s state.AppState) []byte {
+	switch {
+	case s.TunMode:
+		return icons.Blue
+	case s.SystemProxy && s.MihomoRunning:
+		return icons.Green
+	default:
+		return icons.Gray
+	}
+}
+
+// executablePath 返回当前可执行文件路径。
+func executablePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
+}
+
+// isElevated 判断当前进程是否已提权。
+func isElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// instanceRunning 判断是否已有实例在运行。
+func instanceRunning() bool {
+	name, err := windows.UTF16PtrFromString(mutexName)
 	if err != nil {
 		return false
 	}
-	f.Close()
-	return true
+	handle, err := windows.OpenMutex(windows.SYNCHRONIZE, false, name)
+	if err == nil {
+		windows.CloseHandle(handle)
+		return true
+	}
+	// 能打开失败是因为存在但没权限：同样说明已有实例。
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
-// relaunchAsAdmin re-executes the current binary with the "runas" verb,
-// which triggers a UAC elevation prompt.
-func relaunchAsAdmin() {
-	exePath, err := os.Executable()
+// acquireInstance 创建单实例互斥量；已有实例时返回 false。
+func acquireInstance() (windows.Handle, bool) {
+	name, err := windows.UTF16PtrFromString(mutexName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "无法获取可执行文件路径: %v\n", err)
-		os.Exit(1)
+		return 0, true
+	}
+	handle, err := windows.CreateMutex(nil, false, name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return 0, false
+		}
+		// 互斥量创建失败不应阻止程序运行。
+		return 0, true
+	}
+	return handle, true
+}
+
+// relaunchElevated 通过 UAC 以管理员身份重新启动自身。
+func relaunchElevated(configPath string) {
+	exe, err := os.Executable()
+	if err != nil {
+		showMessage("mihomo-tray", "无法获取程序路径: "+err.Error())
+		return
 	}
 
-	exePtr, _ := syscall.UTF16PtrFromString(exePath)
-	verbPtr, _ := syscall.UTF16PtrFromString("runas")
-	cwdPtr, _ := syscall.UTF16PtrFromString("")
+	verb, _ := windows.UTF16PtrFromString("runas")
+	file, _ := windows.UTF16PtrFromString(exe)
 
-	// ShellExecuteW(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd)
-	procShellExecW.Call(
-		0,                              // hwnd = NULL
-		uintptr(unsafe.Pointer(verbPtr)), // lpOperation = "runas"
-		uintptr(unsafe.Pointer(exePtr)),   // lpFile = this exe
-		0,                              // lpParameters = NULL
-		uintptr(unsafe.Pointer(cwdPtr)),   // lpDirectory = current dir
-		SW_HIDE,                        // nShowCmd = SW_HIDE (but UAC dialog will show)
-	)
+	var argsPtr *uint16
+	if configPath != "" {
+		argsPtr, _ = windows.UTF16PtrFromString(`--config "` + configPath + `"`)
+	}
 
-	// Exit the non-elevated instance.
-	os.Exit(0)
+	err = windows.ShellExecute(0, verb, file, argsPtr, nil, windows.SW_SHOWNORMAL)
+	if err == nil {
+		return
+	}
+	if errors.Is(err, windows.ERROR_CANCELLED) {
+		showMessage("mihomo-tray", "已取消管理员授权。\n修改系统代理和开机自启动需要管理员权限。")
+		return
+	}
+	showMessage("mihomo-tray", "无法以管理员身份启动: "+err.Error())
+}
+
+// showMessage 弹出系统消息框。
+func showMessage(title, text string) {
+	t, _ := windows.UTF16PtrFromString(text)
+	c, _ := windows.UTF16PtrFromString(title)
+	_, _ = windows.MessageBox(0, t, c, windows.MB_OK|windows.MB_ICONERROR)
+}
+
+// showInfo 弹出一条普通提示框。
+func showInfo(title, text string) {
+	t, _ := windows.UTF16PtrFromString(text)
+	c, _ := windows.UTF16PtrFromString(title)
+	_, _ = windows.MessageBox(0, t, c, windows.MB_OK|windows.MB_ICONINFORMATION)
 }

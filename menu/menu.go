@@ -1,235 +1,155 @@
+// Package menu 构建并刷新托盘菜单。
+//
+// 它只依赖 state 与 systray：所有业务动作都通过 Actions 接口交给 controller。
 package menu
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/getlantern/systray"
 
-	"mihomo-tray/icons"
-	"mihomo-tray/mihomo"
-	"mihomo-tray/registry"
 	"mihomo-tray/state"
 )
 
-// menuItems holds references to all dynamic menu items.
-type menuItems struct {
-	statusDisplay *systray.MenuItem
-
-	systemProxy *systray.MenuItem
-
-	modeSubmenu *systray.MenuItem
-	modeRule    *systray.MenuItem
-	modeGlobal  *systray.MenuItem
-	modeDirect  *systray.MenuItem
-
-	tunMode   *systray.MenuItem
-	autoStart *systray.MenuItem
+// Actions 是菜单需要的业务动作。
+type Actions interface {
+	ToggleProxy()
+	SetMode(mode string)
+	ToggleTUN()
+	Reload()
+	ToggleAutoStart()
+	Quit()
 }
 
-// Build creates the full tray menu and returns references to dynamic items.
-// It also wires up all click handlers.
-func Build(client *mihomo.Client, proxyPort int, fakeIPFilter []string, exePath string) *menuItems {
-	mi := &menuItems{}
+// Menu 保存菜单项，便于每次状态更新时刷新。
+type Menu struct {
+	actions Actions
 
-	// --- Status display (disabled) ---
-	mi.statusDisplay = systray.AddMenuItem("Mihomo 状态: 检测中...", "")
-	mi.statusDisplay.Disable()
-
-	systray.AddSeparator()
-
-	// --- System proxy toggle ---
-	mi.systemProxy = systray.AddMenuItemCheckbox("系统代理", "开启/关闭 Windows 系统代理", false)
-	go func() {
-		for range mi.systemProxy.ClickedCh {
-			if mi.systemProxy.Checked() {
-				// Currently checked → disable
-				if err := registry.DisableSystemProxy(); err == nil {
-					mi.systemProxy.Uncheck()
-				}
-			} else {
-				// Currently unchecked → enable
-				if err := registry.EnableSystemProxy(proxyPort, fakeIPFilter); err == nil {
-					mi.systemProxy.Check()
-				}
-			}
-		}
-	}()
-
-	// --- Mode submenu ---
-	mi.modeSubmenu = systray.AddMenuItem("代理模式", "切换 Mihomo 代理模式")
-	mi.modeRule = mi.modeSubmenu.AddSubMenuItemCheckbox("Rule (规则)", "规则模式", false)
-	mi.modeGlobal = mi.modeSubmenu.AddSubMenuItemCheckbox("Global (全局)", "全局模式", false)
-	mi.modeDirect = mi.modeSubmenu.AddSubMenuItemCheckbox("Direct (直连)", "直连模式", false)
-
-	// Mode switching with radio-button behavior.
-	go func() {
-		for range mi.modeRule.ClickedCh {
-			if err := client.SetMode("rule"); err == nil {
-				setModeChecked(mi, "rule")
-			}
-		}
-	}()
-	go func() {
-		for range mi.modeGlobal.ClickedCh {
-			if err := client.SetMode("global"); err == nil {
-				setModeChecked(mi, "global")
-			}
-		}
-	}()
-	go func() {
-		for range mi.modeDirect.ClickedCh {
-			if err := client.SetMode("direct"); err == nil {
-				setModeChecked(mi, "direct")
-			}
-		}
-	}()
-
-	// --- TUN mode toggle ---
-	mi.tunMode = systray.AddMenuItemCheckbox("TUN 模式", "开启/关闭 TUN 虚拟网卡模式", false)
-	go func() {
-		for range mi.tunMode.ClickedCh {
-			enable := !mi.tunMode.Checked()
-			if err := client.SetTUN(enable); err == nil {
-				if enable {
-					mi.tunMode.Check()
-				} else {
-					mi.tunMode.Uncheck()
-				}
-			}
-		}
-	}()
-
-	systray.AddSeparator()
-
-	// --- Auto-start toggle ---
-	mi.autoStart = systray.AddMenuItemCheckbox("开机自启动", "允许开机时自动启动", registry.IsAutoStartEnabled())
-	go func() {
-		for range mi.autoStart.ClickedCh {
-			enabled := !mi.autoStart.Checked()
-			if err := registry.SetAutoStart(enabled, exePath); err == nil {
-				if enabled {
-					mi.autoStart.Check()
-				} else {
-					mi.autoStart.Uncheck()
-				}
-			}
-		}
-	}()
-
-	// --- Reload config ---
-	reloadItem := systray.AddMenuItem("重载配置", "重新加载 Mihomo 配置文件")
-	go func() {
-		for range reloadItem.ClickedCh {
-			_ = client.ReloadConfig()
-		}
-	}()
-
-	systray.AddSeparator()
-
-	// --- Exit submenu ---
-	exitSubmenu := systray.AddMenuItem("退出", "退出程序")
-	exitAndStop := exitSubmenu.AddSubMenuItem("退出并停止 Mihomo", "退出程序并结束 mihomo.exe 进程")
-	exitOnly := exitSubmenu.AddSubMenuItem("仅退出程序", "退出程序但保持 mihomo.exe 运行")
-
-	go func() {
-		for range exitAndStop.ClickedCh {
-			_ = mihomo.Stop()
-			systray.Quit()
-		}
-	}()
-	go func() {
-		for range exitOnly.ClickedCh {
-			systray.Quit()
-		}
-	}()
-
-	return mi
+	mniProxy     *systray.MenuItem
+	mniRule      *systray.MenuItem
+	mniGlobal    *systray.MenuItem
+	mniDirect    *systray.MenuItem
+	mniTun       *systray.MenuItem
+	mniReload    *systray.MenuItem
+	mniAutoStart *systray.MenuItem
+	mniMessage   *systray.MenuItem
+	mniQuit      *systray.MenuItem
 }
 
-// setModeChecked unchecks all mode items and checks only the active one.
-func setModeChecked(mi *menuItems, mode string) {
-	mi.modeRule.Uncheck()
-	mi.modeGlobal.Uncheck()
-	mi.modeDirect.Uncheck()
-
-	switch mode {
-	case "rule":
-		mi.modeRule.Check()
-	case "global":
-		mi.modeGlobal.Check()
-	case "direct":
-		mi.modeDirect.Check()
-	}
+// New 创建菜单并绑定回调。菜单项此时尚未加入（需在 onReady 中调用 Build）。
+func New(actions Actions) *Menu {
+	return &Menu{actions: actions}
 }
 
-// Refresh updates all menu item states and the tray icon based on the current AppState.
-func Refresh(mi *menuItems, s state.AppState, exePath string) {
-	// Update status line.
+// Build 创建并加入所有菜单项，只能在 onReady 内调用。
+func (m *Menu) Build() {
+	m.mniProxy = systray.AddMenuItem("系统代理", "开启/关闭系统代理")
+	systray.AddSeparator()
+
+	m.mniRule = systray.AddMenuItemCheckbox("规则模式", "按规则分流", true)
+	m.mniGlobal = systray.AddMenuItemCheckbox("全局模式", "全部走代理", false)
+	m.mniDirect = systray.AddMenuItemCheckbox("直连模式", "全部直连", false)
+	systray.AddSeparator()
+
+	m.mniTun = systray.AddMenuItemCheckbox("TUN 模式", "开启/关闭虚拟网卡", false)
+	m.mniReload = systray.AddMenuItem("重载配置", "让 mihomo 重新加载配置文件")
+	m.mniAutoStart = systray.AddMenuItemCheckbox("开机自启动", "登录 Windows 时自动运行", false)
+	m.mniMessage = systray.AddMenuItem("", "")
+	m.mniMessage.Hide()
+	m.mniQuit = systray.AddMenuItem("退出", "关闭系统代理并退出")
+
+	go m.handleClicks()
+}
+
+// Apply 根据状态快照刷新菜单。
+func (m *Menu) Apply(s state.AppState) {
+	applyCheck(m.mniProxy, s.SystemProxy)
+
+	applyCheck(m.mniRule, s.MihomoMode == "rule")
+	applyCheck(m.mniGlobal, s.MihomoMode == "global")
+	applyCheck(m.mniDirect, s.MihomoMode == "direct")
+
+	applyCheck(m.mniTun, s.TunMode)
+	applyCheck(m.mniAutoStart, s.AutoStart)
+
 	if s.MihomoRunning {
-		modeText := s.MihomoMode
-		if modeText == "" || modeText == "unknown" {
-			modeText = "未知"
-		}
-		mi.statusDisplay.SetTitle(fmt.Sprintf("Mihomo 状态: 运行中 (%s)", modeText))
+		m.mniRule.Enable()
+		m.mniGlobal.Enable()
+		m.mniDirect.Enable()
+		m.mniTun.Enable()
+		m.mniReload.Enable()
 	} else {
-		mi.statusDisplay.SetTitle("Mihomo 状态: 未运行")
+		m.mniRule.Disable()
+		m.mniGlobal.Disable()
+		m.mniDirect.Disable()
+		m.mniTun.Disable()
+		m.mniReload.Disable()
 	}
 
-	// Update system proxy checkbox.
-	if s.SystemProxy {
-		mi.systemProxy.Check()
-	} else {
-		mi.systemProxy.Uncheck()
-	}
-
-	// Update mode radio buttons.
-	if s.MihomoRunning {
-		mi.modeSubmenu.Enable()
-		setModeChecked(mi, s.MihomoMode)
-	} else {
-		mi.modeSubmenu.Disable()
-	}
-
-	// Update TUN mode checkbox.
-	if s.MihomoRunning {
-		mi.tunMode.Enable()
-		if s.TunMode {
-			mi.tunMode.Check()
+	if s.Message != "" {
+		if s.MessageIsError {
+			m.mniMessage.SetTitle("❌ " + s.Message)
 		} else {
-			mi.tunMode.Uncheck()
+			m.mniMessage.SetTitle("✅ " + s.Message)
 		}
+		m.mniMessage.Show()
 	} else {
-		mi.tunMode.Disable()
+		m.mniMessage.Hide()
 	}
 
-	// Update auto-start checkbox.
-	if registry.IsAutoStartEnabled() {
-		mi.autoStart.Check()
-	} else {
-		mi.autoStart.Uncheck()
-	}
-
-	// Update tray icon.
-	updateIcon(s)
+	systray.SetTooltip(buildTooltip(s))
 }
 
-// updateIcon sets the tray icon based on state.
-func updateIcon(s state.AppState) {
+// handleClicks 把菜单点击分发到 Actions。
+func (m *Menu) handleClicks() {
+	for {
+		select {
+		case <-m.mniProxy.ClickedCh:
+			m.actions.ToggleProxy()
+		case <-m.mniRule.ClickedCh:
+			m.actions.SetMode("rule")
+		case <-m.mniGlobal.ClickedCh:
+			m.actions.SetMode("global")
+		case <-m.mniDirect.ClickedCh:
+			m.actions.SetMode("direct")
+		case <-m.mniTun.ClickedCh:
+			m.actions.ToggleTUN()
+		case <-m.mniReload.ClickedCh:
+			m.actions.Reload()
+		case <-m.mniAutoStart.ClickedCh:
+			m.actions.ToggleAutoStart()
+		case <-m.mniQuit.ClickedCh:
+			m.actions.Quit()
+			return
+		}
+	}
+}
+
+// buildTooltip 生成鼠标悬停提示。
+func buildTooltip(s state.AppState) string {
+	kernel := "未运行"
+	if s.MihomoRunning {
+		kernel = "运行中"
+	}
+	proxy := "关"
+	if s.SystemProxy {
+		proxy = "开"
+	}
+	tun := "关"
 	if s.TunMode {
-		systray.SetIcon(icons.Blue)
-	} else if s.SystemProxy && s.MihomoRunning {
-		systray.SetIcon(icons.Green)
-	} else {
-		systray.SetIcon(icons.Gray)
+		tun = "开"
 	}
+	return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s", kernel, s.MihomoMode, proxy, tun)
 }
 
-// GetExePath returns the full path to the current executable.
-func GetExePath() string {
-	p, err := os.Executable()
-	if err != nil {
-		return ""
+// applyCheck 只在状态变化时调用 Check/Uncheck，避免无意义的重绘。
+func applyCheck(item *systray.MenuItem, checked bool) {
+	if item.Checked() == checked {
+		return
 	}
-	return p
+	if checked {
+		item.Check()
+	} else {
+		item.Uncheck()
+	}
 }

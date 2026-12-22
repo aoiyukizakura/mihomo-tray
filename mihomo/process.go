@@ -7,83 +7,120 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-// IsRunning checks whether a mihomo.exe process is currently running.
-func IsRunning() bool {
-	cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq mihomo.exe", "/NH")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.Output()
+const exeName = "mihomo.exe"
+
+// PIDs 返回所有 mihomo.exe 进程号。
+//
+// 使用进程快照而不是 tasklist 子进程：不依赖系统语言，也不产生额外进程。
+func PIDs() ([]uint32, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	return strings.Contains(string(out), "mihomo.exe")
+	defer windows.CloseHandle(snapshot)
+
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	var pids []uint32
+	for err := windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), exeName) {
+			pids = append(pids, entry.ProcessID)
+		}
+	}
+	return pids, nil
 }
 
-// findMihomo locates mihomo.exe by searching, in order:
-//  1. PATH (works for scoop, manual installs added to PATH)
-//  2. Same directory as the current executable (portable layout)
-//  3. Common scoop shims path
+// IsRunning 检查是否有 mihomo.exe 在运行。
+func IsRunning() bool {
+	pids, err := PIDs()
+	return err == nil && len(pids) > 0
+}
+
+// Start 在后台启动 mihomo.exe（隐藏控制台）。
 //
-// Returns the full path, or an error if not found.
+// 查找顺序：PATH → 程序自身目录 → scoop shims。
+// configPath 非空时以 `-f <configPath>` 启动，让内核与托盘读取同一份配置。
+func Start(configPath string) error {
+	mihomoPath, err := findMihomo()
+	if err != nil {
+		return err
+	}
+
+	args := []string{}
+	if configPath != "" {
+		args = append(args, "-f", configPath)
+	}
+
+	cmd := exec.Command(mihomoPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动 mihomo 失败 (%s): %w", mihomoPath, err)
+	}
+
+	// 释放进程句柄，让 mihomo 独立存活。
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+// Stop 终止所有 mihomo.exe 进程。
+func Stop() error {
+	pids, err := PIDs()
+	if err != nil {
+		return fmt.Errorf("枚举 mihomo 进程失败: %w", err)
+	}
+	if len(pids) == 0 {
+		return nil
+	}
+
+	var firstErr error
+	for _, pid := range pids {
+		handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("结束 mihomo (pid %d) 失败: %w", pid, err)
+			}
+			continue
+		}
+		err = windows.TerminateProcess(handle, 1)
+		windows.CloseHandle(handle)
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("结束 mihomo (pid %d) 失败: %w", pid, err)
+		}
+	}
+	return firstErr
+}
+
+// findMihomo 依次在 PATH、自身目录、scoop shims 中查找 mihomo.exe。
 func findMihomo() (string, error) {
-	// 1. Look up in PATH first — covers scoop shims and any PATH install.
-	if p, err := exec.LookPath("mihomo.exe"); err == nil {
+	if p, err := exec.LookPath(exeName); err == nil {
 		return p, nil
 	}
 	if p, err := exec.LookPath("mihomo"); err == nil {
 		return p, nil
 	}
 
-	// 2. Check the executable's own directory (portable layout).
 	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		candidate := filepath.Join(exeDir, "mihomo.exe")
+		candidate := filepath.Join(filepath.Dir(exe), exeName)
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate, nil
 		}
 	}
 
-	// 3. Check common scoop shims directory.
 	if home, err := os.UserHomeDir(); err == nil {
-		scoopShim := filepath.Join(home, "scoop", "shims", "mihomo.exe")
-		if _, err := os.Stat(scoopShim); err == nil {
-			return scoopShim, nil
+		shim := filepath.Join(home, "scoop", "shims", exeName)
+		if _, err := os.Stat(shim); err == nil {
+			return shim, nil
 		}
 	}
 
-	return "", fmt.Errorf("未找到 mihomo.exe：请确保 mihomo 已安装并添加到 PATH 环境变量中（scoop 用户请确认 scoop/shims 在 PATH 中）")
-}
-
-// Start launches mihomo.exe in the background with its console window hidden.
-// It searches for the binary via PATH, the current directory, and common scoop
-// locations. Returns an error if the binary cannot be found or fails to start.
-func Start() error {
-	mihomoPath, err := findMihomo()
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.Command(mihomoPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	// Detach from parent so mihomo keeps running even if tray exits.
-	cmd.SysProcAttr.CreationFlags = syscall.CREATE_NEW_PROCESS_GROUP
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 mihomo 失败 (%s): %w", mihomoPath, err)
-	}
-
-	// Release the process handle so it runs independently.
-	go func() {
-		cmd.Wait()
-	}()
-
-	return nil
-}
-
-// Stop kills any running mihomo.exe process.
-func Stop() error {
-	cmd := exec.Command("taskkill", "/F", "/IM", "mihomo.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Run()
+	return "", fmt.Errorf("未找到 mihomo.exe：请确保 mihomo 已安装并添加到 PATH（scoop 用户请确认 scoop/shims 在 PATH 中）")
 }
