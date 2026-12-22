@@ -3,7 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"mihomo-tray/notice"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -25,9 +28,9 @@ dns:
     - +.example.com
     - geosite:cn
 `)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load() 返回错误: %v", err)
+	cfg, failure := Load(path)
+	if failure.Valid() {
+		t.Fatalf("Load() 返回错误: %+v", failure)
 	}
 	if cfg.Path != path {
 		t.Errorf("Path = %q, 期望 %q", cfg.Path, path)
@@ -47,9 +50,9 @@ dns:
 }
 
 func TestLoadFallsBackToDefaults(t *testing.T) {
-	cfg, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
-	if err == nil {
-		t.Fatal("配置文件不存在时期望返回错误")
+	cfg, failure := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+	if failure.Code() != notice.ConfigMissing {
+		t.Fatalf("failure = %+v", failure)
 	}
 	if cfg.MixedPort != DefaultMixedPort {
 		t.Errorf("MixedPort = %d, 期望 %d", cfg.MixedPort, DefaultMixedPort)
@@ -63,12 +66,36 @@ func TestLoadFallsBackToDefaults(t *testing.T) {
 }
 
 func TestLoadHTTPPortFallback(t *testing.T) {
-	cfg, err := Load(writeTempConfig(t, "port: 7892\n"))
-	if err != nil {
-		t.Fatalf("Load() 返回错误: %v", err)
+	cfg, failure := Load(writeTempConfig(t, "port: 7892\n"))
+	if failure.Valid() {
+		t.Fatalf("Load() 返回错误: %+v", failure)
 	}
 	if cfg.MixedPort != 7892 {
 		t.Errorf("MixedPort = %d, 期望 7892", cfg.MixedPort)
+	}
+}
+
+func TestLoadClassifiesYAMLErrorWithoutRawSecret(t *testing.T) {
+	cfg, failure := Load(writeTempConfig(t, "secret: TOP-SECRET\nmixed-port: [\n"))
+	if failure.Code() != notice.ConfigInvalidYAML || !strings.Contains(failure.Text(), "第") {
+		t.Fatalf("failure = %+v text=%q", failure, failure.Text())
+	}
+	if strings.Contains(failure.Text(), "SECRET") {
+		t.Fatalf("配置正文进入 Notice: %q", failure.Text())
+	}
+	if cfg.MixedPort != DefaultMixedPort {
+		t.Fatalf("失败回退端口 = %d", cfg.MixedPort)
+	}
+}
+
+func TestLoadUnreadable(t *testing.T) {
+	// 目录不能作为普通文件读取；错误被归为不可读而非不存在。
+	cfg, failure := Load(t.TempDir())
+	if failure.Code() != notice.ConfigUnreadable {
+		t.Fatalf("failure = %+v", failure)
+	}
+	if cfg.MixedPort != DefaultMixedPort || cfg.ControllerAddr != "127.0.0.1:9090" {
+		t.Fatalf("默认回退 = %+v", cfg)
 	}
 }
 

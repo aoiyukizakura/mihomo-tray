@@ -1,250 +1,504 @@
-// Package controller 承载所有业务动作：系统代理、代理模式、TUN、自启、退出清理。
+// Package controller 承载业务动作：系统代理、代理模式、TUN、自启与退出清理。
 //
-// 它不依赖 systray，菜单层与 main 通过接口注入具体实现，便于测试。
+// 菜单只转发动作；会等待网络或进程的操作在一次性后台任务中执行，业务状态由 state
+// 的原子代次和排他槽保护。持有状态锁时绝不调用界面、HTTP 或进程 API。
 package controller
 
 import (
-	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"mihomo-tray/clock"
+	"mihomo-tray/domain"
+	"mihomo-tray/notice"
 	"mihomo-tray/state"
 )
 
-// Kernel 抽象 mihomo 内核。
+const (
+	kernelStartTimeout = 10 * time.Second
+	kernelPollInterval = 300 * time.Millisecond
+)
+
+// Kernel 抽象 mihomo 内核及其两条独立观测轴。实现负责在系统边界完成受控映射。
 type Kernel interface {
-	Start() error
-	Stop() error
-	Running() bool
-	Snapshot() (alive bool, mode string, tun bool)
-	SetMode(mode string) error
-	SetTUN(enable bool) error
-	Reload() error
+	Start() notice.Notice
+	Stop() notice.Notice
+	Observe() domain.KernelObservation
+	SetMode(mode string) notice.Notice
+	SetTUN(enable bool) notice.Notice
+	Reload() notice.Notice
 }
 
-// SystemProxy 抽象 Windows 系统代理。
+// SystemProxy 抽象 Windows 系统代理；错误必须在适配器边界归类。
 type SystemProxy interface {
 	Enabled() bool
-	Enable(port int, bypass []string) error
-	Disable() error
+	Enable(port int, bypass []string) notice.Notice
+	Disable() notice.Notice
 }
 
 // AutoStart 抽象开机自启动。
 type AutoStart interface {
 	Enabled() bool
-	Set(enabled bool, exePath string) error
-}
-
-// Notifier 用于向用户反馈瞬时消息。
-type Notifier interface {
-	Notify(msg string, isError bool)
+	Set(enabled bool, exePath string) notice.Notice
 }
 
 // Options 是构造 Controller 所需的依赖。
 type Options struct {
-	Kernel      Kernel
-	SystemProxy SystemProxy
-	AutoStart   AutoStart
-	Notifier    Notifier
-	Poll        *state.Poller
-	Bypass      []string
-	MixedPort   int
-	ExePath     string
+	Kernel       Kernel
+	SystemProxy  SystemProxy
+	AutoStart    AutoStart
+	Poll         *state.Poller
+	Clock        clock.Clock
+	Bypass       []string
+	MixedPort    int
+	ExePath      string
+	TrayElevated bool
 }
 
 // Controller 串联内核、系统代理与状态。
 type Controller struct {
-	kernel    Kernel
-	sysProxy  SystemProxy
-	autoStart AutoStart
-	notifier  Notifier
-	poll      *state.Poller
-	bypass    []string
-	mixedPort int
-	exePath   string
+	kernel       Kernel
+	sysProxy     SystemProxy
+	autoStart    AutoStart
+	poll         *state.Poller
+	clock        clock.Clock
+	bypass       []string
+	mixedPort    int
+	exePath      string
+	trayElevated bool
+
+	// proxyMu 只串行化系统代理的读写，不覆盖内核启动/重载的等待。
+	proxyMu sync.Mutex
+	exiting atomic.Bool
 }
 
 // New 创建 Controller，并让状态轮询使用本对象的探测逻辑。
 func New(opts Options) *Controller {
 	c := &Controller{
-		kernel:    opts.Kernel,
-		sysProxy:  opts.SystemProxy,
-		autoStart: opts.AutoStart,
-		notifier:  opts.Notifier,
-		poll:      opts.Poll,
-		bypass:    opts.Bypass,
-		mixedPort: opts.MixedPort,
-		exePath:   opts.ExePath,
+		kernel:       opts.Kernel,
+		sysProxy:     opts.SystemProxy,
+		autoStart:    opts.AutoStart,
+		poll:         opts.Poll,
+		clock:        clock.Or(opts.Clock),
+		bypass:       opts.Bypass,
+		mixedPort:    opts.MixedPort,
+		exePath:      opts.ExePath,
+		trayElevated: opts.TrayElevated,
 	}
 	if c.poll == nil {
 		c.poll = state.NewPoller(nil, nil)
 	}
 	c.poll.SetProbe(c.probe)
-	c.poll.SetAutoStartReader(c.autoStart.Enabled)
 	return c
 }
 
-// Poll 返回状态轮询器。
+// Poll 返回状态存储。
 func (c *Controller) Poll() *state.Poller { return c.poll }
 
-// probe 供状态轮询调用：探测内核、模式、系统代理与 TUN。
-func (c *Controller) probe() (running bool, mode string, sysProxyOn bool, tun bool) {
-	sysProxyOn = c.sysProxy.Enabled()
-	alive, mode, tun := c.kernel.Snapshot()
-	if !alive {
-		return false, "unknown", sysProxyOn, false
+// probe 同时观测系统代理、自启动、进程侧与 API 侧，不在状态锁内运行。
+func (c *Controller) probe() domain.ProbeResult {
+	return domain.ProbeResult{
+		Kernel:       c.kernel.Observe(),
+		SystemProxy:  c.sysProxy.Enabled(),
+		AutoStart:    c.autoStart.Enabled(),
+		TrayElevated: c.trayElevated,
 	}
-	return true, mode, sysProxyOn, tun
 }
 
-// InitialState 启动时调用：尽力启动内核，并同步一次状态。
+// InitialState 在 D 阶段启动时尽力拉起内核并刷新状态。
+//
+// E1 将移除启动自动拉核；这仍是 v1.x 兼容行为，但等待已移出菜单线程。
 func (c *Controller) InitialState() {
-	_ = c.EnsureKernel()
+	go c.initialEnsureKernel()
+}
+
+func (c *Controller) initialEnsureKernel() {
+	if c.exiting.Load() {
+		return
+	}
+	obs := c.kernel.Observe()
+	if obs.Process.State != domain.ProcessAbsent {
+		c.poll.Trigger()
+		return
+	}
+	token, ok := c.poll.TryBeginOperation(domain.OpStartingKernel)
+	if !ok {
+		return
+	}
+	ready, failure := c.startAndWait(token)
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	c.poll.EndOperation(token)
+	if !ready && failure.Valid() {
+		c.poll.ReportError(state.IssueKernelStart, failure)
+	}
 	c.poll.Trigger()
 }
 
-// EnsureKernel 在内核未运行时拉起，并等待 API 可用。
-//
-// 只在内核运行且 API 存活时返回 nil；超时会返回错误，由调用方提示用户。
-func (c *Controller) EnsureKernel() error {
-	if c.kernel.Running() {
-		return nil
-	}
-	if err := c.kernel.Start(); err != nil {
-		return err
-	}
+// ToggleProxy 是非阻塞菜单入口；关闭代理不等待任何内核锁。
+func (c *Controller) ToggleProxy() { go c.toggleProxy() }
 
-	// 内核冷启动 + 加载大量规则可能需要几秒，最多等 10 秒。
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(300 * time.Millisecond)
-		if alive, _, _ := c.kernel.Snapshot(); alive {
-			return nil
-		}
+func (c *Controller) toggleProxy() {
+	if c.exiting.Load() {
+		return
 	}
-	return fmt.Errorf("mihomo 启动超时，请检查配置文件或手动运行 mihomo 查看错误")
+	c.proxyMu.Lock()
+	enabled := c.sysProxy.Enabled()
+	if enabled {
+		failure := c.sysProxy.Disable()
+		c.proxyMu.Unlock()
+		if failure.Valid() {
+			c.poll.ReportError(state.IssueProxyDisable, notice.New(notice.ProxyDisableFailed))
+		} else {
+			c.poll.ReportSuccess(state.IssueProxyDisable, notice.New(notice.ProxyDisabled))
+		}
+		c.poll.Trigger()
+		return
+	}
+	c.proxyMu.Unlock()
+	c.enableProxy()
 }
 
-// ToggleProxy 开关系统代理。
-//
-// 开启前确认内核 API 可用，避免"代理指向不存在的端口"导致断网。
-func (c *Controller) ToggleProxy() {
-	if c.sysProxy.Enabled() {
-		if err := c.sysProxy.Disable(); err != nil {
-			c.ReportError(err)
+// DisableProxy 是独立低延迟入口，D5 风险处置与退出清理均不经过内核操作槽。
+func (c *Controller) DisableProxy() { go c.disableProxy() }
+
+func (c *Controller) disableProxy() {
+	if c.exiting.Load() {
+		return
+	}
+	c.proxyMu.Lock()
+	failure := c.sysProxy.Disable()
+	c.proxyMu.Unlock()
+	if failure.Valid() {
+		c.poll.ReportError(state.IssueProxyDisable, notice.New(notice.ProxyDisableFailed))
+	} else {
+		c.poll.ReportSuccess(state.IssueProxyDisable, notice.New(notice.ProxyDisabled))
+	}
+	c.poll.Trigger()
+}
+
+func (c *Controller) enableProxy() {
+	if c.exiting.Load() {
+		return
+	}
+	obs := c.kernel.Observe()
+	if !kernelWritable(obs) {
+		if obs.Process.State == domain.ProcessAbsent {
+			token, ok := c.poll.TryBeginOperation(domain.OpStartingKernel)
+			if !ok {
+				return
+			}
+			go c.enableProxyAfterStart(token)
 			return
 		}
-		c.notifier.Notify("系统代理 已关闭", false)
+		c.poll.ReportError(state.IssueProxyEnable, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+	c.writeEnableProxy()
+}
+
+func (c *Controller) writeEnableProxy() {
+	c.proxyMu.Lock()
+	if c.exiting.Load() {
+		c.proxyMu.Unlock()
+		return
+	}
+	failure := c.sysProxy.Enable(c.mixedPort, c.bypass)
+	c.proxyMu.Unlock()
+	if failure.Valid() {
+		c.poll.ReportError(state.IssueProxyEnable, notice.New(notice.ProxyEnableFailed))
+	} else {
+		c.poll.ReportSuccess(state.IssueProxyEnable, notice.WithPort(notice.ProxyEnabled, c.mixedPort))
+	}
+	c.poll.Trigger()
+}
+
+func (c *Controller) enableProxyAfterStart(token uint64) {
+	ready, failure := c.startAndWait(token)
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	if !ready {
+		c.poll.EndOperation(token)
+		c.poll.ReportError(state.IssueProxyEnable, failure)
 		c.poll.Trigger()
 		return
 	}
 
-	if alive, _, _ := c.kernel.Snapshot(); !alive {
-		if err := c.EnsureKernel(); err != nil {
-			c.ReportError(err)
-			return
+	c.proxyMu.Lock()
+	if !c.poll.IsCurrent(token) || c.exiting.Load() {
+		c.proxyMu.Unlock()
+		return
+	}
+	failure = c.sysProxy.Enable(c.mixedPort, c.bypass)
+	c.proxyMu.Unlock()
+
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	c.poll.EndOperation(token)
+	if failure.Valid() {
+		c.poll.ReportError(state.IssueProxyEnable, notice.New(notice.ProxyEnableFailed))
+	} else {
+		c.poll.ReportSuccess(state.IssueProxyEnable, notice.WithPort(notice.ProxyEnabled, c.mixedPort))
+	}
+	c.poll.Trigger()
+}
+
+// startAndWait 在单次用户启动操作内有界等待受管进程与 API 就绪。
+//
+// 返回 ready=false/failure 非零表示明确失败；代次失效时返回 ready=false/零 Notice，
+// 调用方必须先检查 IsCurrent 才能发布反馈。
+func (c *Controller) startAndWait(token uint64) (bool, notice.Notice) {
+	if !c.poll.IsCurrent(token) {
+		return false, notice.Notice{}
+	}
+	if failure := c.kernel.Start(); failure.Valid() {
+		return false, failure
+	}
+
+	deadline := c.clock.Now().Add(kernelStartTimeout)
+	for {
+		if !c.poll.IsCurrent(token) {
+			return false, notice.Notice{}
+		}
+		obs := c.kernel.Observe()
+		if obs.API.Health == domain.APIUsable && obs.Process.State == domain.ProcessPresentManaged {
+			return true, notice.Notice{}
+		}
+		if obs.API.Health == domain.APIAuthFailed {
+			return false, notice.New(notice.KernelNotReadyAuthFailed)
+		}
+		if obs.Process.State == domain.ProcessPresentUnowned {
+			return false, notice.New(notice.TargetMismatch)
+		}
+		remaining := deadline.Sub(c.clock.Now())
+		if remaining <= 0 {
+			return false, notice.New(notice.KernelStartTimeout)
+		}
+		wait := kernelPollInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		select {
+		case <-c.clock.After(wait):
+		case <-c.poll.Done():
+			return false, notice.Notice{}
 		}
 	}
-
-	if err := c.sysProxy.Enable(c.mixedPort, c.bypass); err != nil {
-		c.ReportError(err)
-		return
-	}
-	c.notifier.Notify(fmt.Sprintf("系统代理 已开启 (端口 %d)", c.mixedPort), false)
-	c.poll.Trigger()
 }
 
-// SetMode 切换代理模式。
-func (c *Controller) SetMode(mode string) {
-	if err := c.requireKernel(); err != nil {
-		c.ReportError(err)
-		return
-	}
-	if err := c.kernel.SetMode(mode); err != nil {
-		c.ReportError(err)
-		return
-	}
-	c.notifier.Notify("模式已切换为 "+mode, false)
-	c.poll.Trigger()
-}
+// SetMode 是异步菜单入口；无响应/鉴权失败不伪装为本机未安装内核。
+func (c *Controller) SetMode(mode string) { go c.setMode(mode) }
 
-// ToggleTUN 开关 TUN。
-func (c *Controller) ToggleTUN() {
-	if err := c.requireKernel(); err != nil {
-		c.ReportError(err)
+func (c *Controller) setMode(mode string) {
+	if c.exiting.Load() {
 		return
 	}
-
-	_, _, tun := c.kernel.Snapshot()
-	next := !tun
-	if err := c.kernel.SetTUN(next); err != nil {
-		c.ReportError(err)
+	parsed := notice.ParseMode(mode)
+	if parsed == notice.ModeUnknown {
+		c.poll.ReportError(state.IssueMode, notice.New(notice.ModeChangeFailed))
 		return
 	}
-	if next {
-		c.notifier.Notify("TUN 已开启", false)
+	obs := c.kernel.Observe()
+	if !kernelWritable(obs) {
+		c.poll.ReportError(state.IssueMode, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+	token, ok := c.poll.TryBeginOperation(domain.OpChangingMode)
+	if !ok {
+		return
+	}
+	failure := c.kernel.SetMode(string(parsed))
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	c.poll.EndOperation(token)
+	if failure.Valid() {
+		c.poll.ReportError(state.IssueMode, notice.New(notice.ModeChangeFailed))
 	} else {
-		c.notifier.Notify("TUN 已关闭", false)
+		c.poll.ReportSuccess(state.IssueMode, notice.WithMode(notice.ModeChanged, parsed))
 	}
 	c.poll.Trigger()
 }
 
-// Reload 触发内核重载配置。
-func (c *Controller) Reload() {
-	if err := c.requireKernel(); err != nil {
-		c.ReportError(err)
-		return
-	}
-	if err := c.kernel.Reload(); err != nil {
-		c.ReportError(err)
-		return
-	}
-	c.notifier.Notify("配置已重载", false)
-	c.poll.Trigger()
-}
+// ToggleTUN 是异步菜单入口；D 阶段直接操作已有受管内核。
+func (c *Controller) ToggleTUN() { go c.toggleTUN() }
 
-// ToggleAutoStart 切换开机自启动。
-func (c *Controller) ToggleAutoStart() {
-	enable := !c.autoStart.Enabled()
-	if err := c.autoStart.Set(enable, c.exePath); err != nil {
-		c.ReportError(err)
+func (c *Controller) toggleTUN() {
+	if c.exiting.Load() {
 		return
 	}
+	obs := c.kernel.Observe()
+	if !kernelWritable(obs) {
+		c.poll.ReportError(state.IssueTunEnable, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+	enable := !obs.API.Tun
+	issueKey := state.IssueTunDisable
 	if enable {
-		c.notifier.Notify("已开启开机自启动", false)
+		issueKey = state.IssueTunEnable
+	}
+	token, ok := c.poll.TryBeginOperation(domain.OpChangingTun)
+	if !ok {
+		return
+	}
+	failure := c.kernel.SetTUN(enable)
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	c.poll.EndOperation(token)
+	if failure.Valid() {
+		code := notice.TunDisableFailed
+		if enable {
+			code = notice.TunEnableFailed
+		}
+		c.poll.ReportError(issueKey, notice.New(code))
+	} else if enable {
+		c.poll.ReportSuccess(issueKey, notice.New(notice.TunEnabled))
 	} else {
-		c.notifier.Notify("已关闭开机自启动", false)
+		c.poll.ReportSuccess(issueKey, notice.New(notice.TunDisabled))
 	}
 	c.poll.Trigger()
 }
 
-// Shutdown 退出清理：先关系统代理，再停内核。
+// Reload 是异步菜单入口：先发布 Reloading，再由一次性后台任务执行 HTTP。
+func (c *Controller) Reload() { go c.reload() }
+
+func (c *Controller) reload() {
+	if c.exiting.Load() {
+		return
+	}
+	obs := c.kernel.Observe()
+	if !kernelWritable(obs) {
+		c.poll.ReportError(state.IssueReload, requireWritable(obs))
+		c.poll.Trigger()
+		return
+	}
+	token, ok := c.poll.TryBeginOperation(domain.OpReloading)
+	if !ok {
+		return
+	}
+	c.runReload(token)
+}
+
+func (c *Controller) runReload(token uint64) {
+	failure := c.kernel.Reload()
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+
+	if failure.Valid() {
+		mapped := notice.New(notice.ReloadFailed)
+		switch failure.Code() {
+		case notice.APITimeout:
+			mapped = notice.New(notice.ReloadResultUnknown)
+		case notice.APIAuthFailed:
+			mapped = failure
+		}
+		c.poll.EndOperation(token)
+		c.poll.ReportError(state.IssueReload, mapped)
+		c.poll.Trigger()
+		return
+	}
+
+	// HTTP 2xx 只表示请求被接受；恢复可操作态和成功提示前必须由新观测确认健康。
+	obs := c.kernel.Observe()
+	if !c.poll.IsCurrent(token) {
+		return
+	}
+	c.poll.EndOperation(token)
+	if obs.API.Health != domain.APIUsable || obs.Process.State != domain.ProcessPresentManaged {
+		mapped := notice.New(notice.ReloadFailed)
+		if obs.API.Problem.Valid() && obs.API.Health == domain.APIAuthFailed {
+			mapped = obs.API.Problem
+		}
+		c.poll.ReportError(state.IssueReload, mapped)
+	} else {
+		c.poll.ReportSuccess(state.IssueReload, notice.New(notice.Reloaded))
+	}
+	c.poll.Trigger()
+}
+
+// ToggleAutoStart 读写 HKCU Run，不占用内核操作槽。
+func (c *Controller) ToggleAutoStart() { go c.toggleAutoStart() }
+
+func (c *Controller) toggleAutoStart() {
+	if c.exiting.Load() {
+		return
+	}
+	enable := !c.autoStart.Enabled()
+	failure := c.autoStart.Set(enable, c.exePath)
+	if enable {
+		if failure.Valid() {
+			c.poll.ReportError(state.IssueAutoStartEnable, notice.New(notice.AutoStartEnableFailed))
+		} else {
+			c.poll.ReportSuccess(state.IssueAutoStartEnable, notice.New(notice.AutoStartEnabled))
+		}
+	} else {
+		if failure.Valid() {
+			c.poll.ReportError(state.IssueAutoStartDisable, notice.New(notice.AutoStartDisableFailed))
+		} else {
+			c.poll.ReportSuccess(state.IssueAutoStartDisable, notice.New(notice.AutoStartDisabled))
+		}
+	}
+	c.poll.Trigger()
+}
+
+// ClearIssue 只移除指定 D1 条目，不触碰事实、风险或配置告警。
+func (c *Controller) ClearIssue(key state.IssueKey) { c.poll.ClearIssue(key) }
+
+// ReportConfigFailure 由宿主在配置边界映射后写入独立 config 键。
+func (c *Controller) ReportConfigFailure(failure notice.Notice) {
+	if failure.Valid() {
+		c.poll.ReportError(state.IssueConfig, failure)
+	}
+}
+
+// Shutdown 置 Exiting、使旧代次失效，再先关代理后停受管内核。
 //
-// 顺序不能反：否则系统代理会指向一个已经消失的端口，用户会断网。
+// D 阶段仍同步完成清理后由 main 请求 systray.Quit；失败保留与重试在 E4/T20 交付。
 func (c *Controller) Shutdown() {
+	c.exiting.Store(true)
+	c.poll.BeginExit()
+	c.proxyMu.Lock()
+	proxyFailure := c.sysProxy.Disable()
+	c.proxyMu.Unlock()
+	if proxyFailure.Valid() {
+		c.poll.ReportError(state.IssueProxyDisable, notice.New(notice.ProxyDisableFailed))
+	}
+	if stopFailure := c.kernel.Stop(); stopFailure.Valid() {
+		c.poll.ReportError(state.IssueKernelStop, notice.New(notice.KernelStopFailed))
+	}
 	c.poll.Stop()
-
-	if err := c.sysProxy.Disable(); err != nil {
-		c.ReportError(err)
-	}
-	if err := c.kernel.Stop(); err != nil {
-		c.ReportError(err)
-	}
 }
 
-// requireKernel 在操作内核前检查 API 是否可用。
-func (c *Controller) requireKernel() error {
-	if alive, _, _ := c.kernel.Snapshot(); !alive {
-		return fmt.Errorf("mihomo 未响应，请先启动内核")
+func kernelWritable(obs domain.KernelObservation) bool {
+	return obs.Process.State == domain.ProcessPresentManaged && obs.API.Health == domain.APIUsable
+}
+
+func requireWritable(obs domain.KernelObservation) notice.Notice {
+	switch obs.Process.State {
+	case domain.ProcessPresentUnowned:
+		return notice.New(notice.TargetNotManaged)
+	case domain.ProcessAbsent:
+		return notice.New(notice.KernelNotRunning)
+	case domain.ProcessUnknown:
+		return notice.New(notice.KernelNotRunning)
 	}
-	return nil
-}
-
-// ReportError 展示错误消息。
-func (c *Controller) ReportError(err error) {
-	c.ReportErrorMessage("操作失败: " + err.Error())
-}
-
-// ReportErrorMessage 展示一条错误文本。
-func (c *Controller) ReportErrorMessage(msg string) {
-	c.notifier.Notify(msg, true)
+	switch obs.API.Health {
+	case domain.APIAuthFailed:
+		return notice.New(notice.APIAuthFailed)
+	case domain.APIUnresponsive:
+		if obs.API.Problem.Valid() {
+			return obs.API.Problem
+		}
+		return notice.New(notice.APITimeout)
+	}
+	return notice.New(notice.KernelNotRunning)
 }

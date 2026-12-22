@@ -5,9 +5,12 @@ package menu
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/getlantern/systray"
 
+	"mihomo-tray/domain"
+	"mihomo-tray/notice"
 	"mihomo-tray/state"
 )
 
@@ -65,18 +68,31 @@ func (m *Menu) Build() {
 	go m.handleClicks()
 }
 
-// Apply 根据状态快照刷新菜单。
-func (m *Menu) Apply(s state.AppState) {
-	applyCheck(m.mniProxy, s.SystemProxy)
+// Apply 根据不可变视图刷新菜单。
+func (m *Menu) Apply(s state.ViewModel) {
+	applyCheck(m.mniProxy, s.Facts.SystemProxy)
 
-	applyCheck(m.mniRule, s.MihomoMode == "rule")
-	applyCheck(m.mniGlobal, s.MihomoMode == "global")
-	applyCheck(m.mniDirect, s.MihomoMode == "direct")
+	applyCheck(m.mniRule, s.Facts.Mode == notice.ModeRule)
+	applyCheck(m.mniGlobal, s.Facts.Mode == notice.ModeGlobal)
+	applyCheck(m.mniDirect, s.Facts.Mode == notice.ModeDirect)
 
-	applyCheck(m.mniTun, s.TunMode)
-	applyCheck(m.mniAutoStart, s.AutoStart)
+	applyCheck(m.mniTun, s.Facts.TunKnown && s.Facts.TunOn)
+	applyCheck(m.mniAutoStart, s.Facts.AutoStart)
 
-	if s.MihomoRunning {
+	exiting := s.Operation == domain.OpExiting || s.Operation == domain.OpExitIncomplete
+	if exiting {
+		m.mniProxy.Disable()
+		m.mniAutoStart.Disable()
+		m.mniQuit.Disable()
+	} else {
+		m.mniProxy.Enable()
+		m.mniAutoStart.Enable()
+		m.mniQuit.Enable()
+	}
+
+	writable := s.Facts.Kernel.Process.State == domain.ProcessPresentManaged &&
+		s.Facts.Kernel.API.Health == domain.APIUsable && !s.Operation.BlocksKernel() && !exiting
+	if writable {
 		m.mniRule.Enable()
 		m.mniGlobal.Enable()
 		m.mniDirect.Enable()
@@ -90,12 +106,8 @@ func (m *Menu) Apply(s state.AppState) {
 		m.mniReload.Disable()
 	}
 
-	if s.Message != "" {
-		if s.MessageIsError {
-			m.mniMessage.SetTitle("❌ " + s.Message)
-		} else {
-			m.mniMessage.SetTitle("✅ " + s.Message)
-		}
+	if title := messageTitle(s); title != "" {
+		m.mniMessage.SetTitle(title)
 		m.mniMessage.Show()
 	} else {
 		m.mniMessage.Hide()
@@ -130,20 +142,130 @@ func (m *Menu) handleClicks() {
 }
 
 // buildTooltip 生成鼠标悬停提示。
-func buildTooltip(s state.AppState) string {
+func buildTooltip(s state.ViewModel) string {
 	kernel := "未运行"
-	if s.MihomoRunning {
+	if s.Facts.Kernel.API.Health == domain.APIUsable {
 		kernel = "运行中"
 	}
 	proxy := "关"
-	if s.SystemProxy {
+	if s.Facts.SystemProxy {
 		proxy = "开"
 	}
-	tun := "关"
-	if s.TunMode {
-		tun = "开"
+	tun := "未知"
+	if s.Facts.TunKnown {
+		tun = "关"
+		if s.Facts.TunOn {
+			tun = "开"
+		}
 	}
-	return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s", kernel, s.MihomoMode, proxy, tun)
+	mode := string(s.Facts.Mode)
+	if mode == "" {
+		mode = string(notice.ModeUnknown)
+	}
+	if s.Operation.Active() {
+		return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s · %s", kernel, mode, proxy, tun, operationLabel(s.Operation))
+	}
+	return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s", kernel, mode, proxy, tun)
+}
+
+func operationLabel(op domain.OperationState) string {
+	switch op {
+	case domain.OpStartingKernel:
+		return "正在启动内核…"
+	case domain.OpRestartingKernel:
+		return "正在重启内核…"
+	case domain.OpReloading:
+		return "正在重载配置…"
+	case domain.OpStoppingKernel:
+		return "正在停止内核…"
+	case domain.OpChangingMode:
+		return "正在切换模式…"
+	case domain.OpChangingTun:
+		return "正在切换 TUN…"
+	case domain.OpWaitingElevation:
+		return "等待管理员授权…"
+	case domain.OpHelperRunning:
+		return "正在提权…"
+	case domain.OpVerifyingKernel:
+		return "正在确认内核…"
+	case domain.OpExiting:
+		return "正在退出…"
+	case domain.OpExitIncomplete:
+		return "退出清理未完成"
+	default:
+		return ""
+	}
+}
+
+// messageTitle 将进行态、成功提示、持久问题、风险与配置告警合并显示，任何一类都不覆盖另一类。
+func messageTitle(s state.ViewModel) string {
+	parts := make([]string, 0, 2+len(s.Issues)+len(s.Risks)+len(s.ConfigWarnings))
+	if label := operationLabel(s.Operation); label != "" {
+		if s.Operation != domain.OpExitIncomplete || !containsRisk(s.Risks, state.RiskExitIncomplete) {
+			parts = append(parts, label)
+		}
+	}
+	if s.Success.Valid() {
+		parts = append(parts, "✅ "+s.Success.Text())
+	}
+	if len(s.Issues) > 0 {
+		parts = append(parts, "❌ "+issueTitle(s.Issues[0].Notice))
+		if len(s.Issues) > 1 {
+			parts = append(parts, fmt.Sprintf("另有 %d 个问题，请查看诊断", len(s.Issues)-1))
+		}
+	}
+	for _, risk := range s.Risks {
+		parts = append(parts, "⚠️ "+riskLabel(risk.Code))
+	}
+	for _, warning := range s.ConfigWarnings {
+		parts = append(parts, "⚠️ "+warningLabel(warning.Code))
+	}
+	return strings.Join(parts, "  |  ")
+}
+
+func containsRisk(risks []state.Risk, code state.RiskCode) bool {
+	for _, risk := range risks {
+		if risk.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func issueTitle(n notice.Notice) string {
+	return n.Text()
+}
+
+func riskLabel(code state.RiskCode) string {
+	switch code {
+	case state.RiskExitIncomplete:
+		return "退出清理未完成"
+	case state.RiskProxyExternalKernel:
+		return "检测到非本应用管理的 mihomo；请手动关闭系统代理"
+	case state.RiskProxyAuthFailed:
+		return "控制 API 鉴权失败；系统代理仍指向 mihomo"
+	case state.RiskProxyKernelDown:
+		return "系统代理已开但 mihomo 未运行；请关闭系统代理"
+	case state.RiskProxyKernelUnresponsive:
+		return "mihomo 无响应，系统代理仍指向它"
+	case state.RiskProxyKernelUnknown:
+		return "无法确认 mihomo 状态，系统代理仍指向它"
+	default:
+		return string(code)
+	}
+}
+
+func warningLabel(code state.WarningCode) string {
+	switch code {
+	case state.WarningControllerExposedNoSecret:
+		return "控制 API 可能暴露且未设置 secret"
+	case state.WarningControllerExposed:
+		return "控制 API 可能监听外部地址，请确认 secret 与防火墙"
+	case state.WarningControllerUncertain:
+		return "无法确认控制 API 是否仅监听本机"
+	default:
+		return string(code)
+	}
 }
 
 func versionLabel(version string) string {

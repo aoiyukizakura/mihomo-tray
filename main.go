@@ -14,9 +14,11 @@ import (
 	"mihomo-tray/autostart"
 	"mihomo-tray/config"
 	"mihomo-tray/controller"
+	"mihomo-tray/domain"
 	"mihomo-tray/icons"
 	"mihomo-tray/menu"
 	"mihomo-tray/mihomo"
+	"mihomo-tray/notice"
 	"mihomo-tray/state"
 	"mihomo-tray/sysproxy"
 )
@@ -65,21 +67,29 @@ func main() {
 
 // run 是提权后的主流程。
 func run(configPath string) {
-	path, _ := config.ResolvePath(configPath)
-	cfg, cfgErr := config.Load(path)
+	path, pathErr := config.ResolvePath(configPath)
+	var cfg *config.Config
+	var cfgErr notice.Notice
+	if pathErr.Valid() {
+		cfg = config.Default()
+		cfgErr = pathErr
+	} else {
+		cfg, cfgErr = config.Load(path)
+	}
 
 	client := mihomo.NewClient(cfg.ControllerAddr, cfg.Secret)
 	poll := state.NewPoller(nil, nil)
+	kernel := newKernelAdapter(client, path)
 
 	ctrl := controller.New(controller.Options{
-		Kernel:      kernelAdapter{client: client, configPath: path},
-		SystemProxy: sysproxy.Ops{},
-		AutoStart:   autostart.Ops{},
-		Notifier:    pollNotifier{poll: poll},
-		Poll:        poll,
-		Bypass:      cfg.FakeIPFilter,
-		MixedPort:   cfg.MixedPort,
-		ExePath:     executablePath(),
+		Kernel:       kernel,
+		SystemProxy:  systemProxyAdapter{},
+		AutoStart:    autoStartAdapter{},
+		Poll:         poll,
+		Bypass:       cfg.FakeIPFilter,
+		MixedPort:    cfg.MixedPort,
+		ExePath:      executablePath(),
+		TrayElevated: isElevated(),
 	})
 
 	// 退出路径有两条（菜单 Quit 与 systray.Quit 回调），用 Once 保证只清理一次。
@@ -93,16 +103,21 @@ func run(configPath string) {
 	systray.Run(func() {
 		systray.SetIcon(icons.Gray)
 		m.Build()
-		poll.SetHandler(func(s state.AppState) {
+		poll.SetHandler(func(s state.ViewModel) {
 			m.Apply(s)
 			systray.SetIcon(iconFor(s))
 		})
 
-		if cfgErr != nil {
-			ctrl.ReportError(cfgErr)
+		if cfgErr.Valid() {
+			ctrl.ReportConfigFailure(cfgErr)
 		}
 
-		go ctrl.InitialState()
+		if cfgErr.Valid() {
+			// 配置未成功加载时不自动拉起内核；保留配置问题待用户处理。
+			poll.Trigger()
+		} else {
+			ctrl.InitialState()
+		}
 		go poll.Start(pollInterval)
 	}, func() {
 		shutdown()
@@ -129,33 +144,106 @@ func (a *actions) Quit() {
 	})
 }
 
-// kernelAdapter 把 mihomo 包适配成 controller.Kernel。
+// kernelAdapter 把 mihomo 包适配成 controller.Kernel，并记住本托盘启动的受管身份。
 type kernelAdapter struct {
 	client     *mihomo.Client
 	configPath string
+
+	mu      sync.Mutex
+	managed *domain.ProcessIdentity
 }
 
-func (k kernelAdapter) Start() error                   { return mihomo.Start(k.configPath) }
-func (k kernelAdapter) Stop() error                    { return mihomo.Stop() }
-func (k kernelAdapter) Running() bool                  { return mihomo.IsRunning() }
-func (k kernelAdapter) SetMode(mode string) error      { return k.client.SetMode(mode) }
-func (k kernelAdapter) SetTUN(enable bool) error       { return k.client.SetTUN(enable) }
-func (k kernelAdapter) Reload() error                  { return k.client.Reload() }
-func (k kernelAdapter) Snapshot() (bool, string, bool) { return k.client.Snapshot() }
-
-// pollNotifier 把 controller 的反馈写回状态轮询器，由菜单显示。
-type pollNotifier struct {
-	poll *state.Poller
+func newKernelAdapter(client *mihomo.Client, configPath string) *kernelAdapter {
+	return &kernelAdapter{client: client, configPath: configPath}
 }
 
-func (n pollNotifier) Notify(msg string, isError bool) { n.poll.Notify(msg, isError) }
+func (k *kernelAdapter) Start() notice.Notice {
+	identity, failure := mihomo.Start(k.configPath)
+	if failure.Valid() {
+		return failure
+	}
+	k.mu.Lock()
+	k.managed = &identity
+	k.mu.Unlock()
+	return notice.Notice{}
+}
+
+func (k *kernelAdapter) Stop() notice.Notice {
+	k.mu.Lock()
+	managed := k.managed
+	k.managed = nil
+	k.mu.Unlock()
+	if managed == nil {
+		return notice.Notice{}
+	}
+	return mihomo.StopManaged(managed)
+}
+
+func (k *kernelAdapter) Observe() domain.KernelObservation {
+	k.mu.Lock()
+	managed := k.managed
+	k.mu.Unlock()
+
+	process := mihomo.ObserveProcess(managed)
+	if managed != nil && process.State != domain.ProcessPresentManaged {
+		k.mu.Lock()
+		if k.managed == managed {
+			k.managed = nil
+		}
+		k.mu.Unlock()
+		managed = nil
+	}
+	return domain.KernelObservation{
+		Process: process,
+		API:     k.client.Snapshot(),
+		Managed: managed,
+	}
+}
+
+func (k *kernelAdapter) SetMode(mode string) notice.Notice { return k.client.SetMode(mode) }
+func (k *kernelAdapter) SetTUN(enable bool) notice.Notice  { return k.client.SetTUN(enable) }
+func (k *kernelAdapter) Reload() notice.Notice             { return k.client.Reload() }
+
+// systemProxyAdapter 在系统边界把 registry/notify 错误映射为固定 Notice。
+type systemProxyAdapter struct{}
+
+func (systemProxyAdapter) Enabled() bool { return sysproxy.Enabled() }
+
+func (systemProxyAdapter) Enable(port int, bypass []string) notice.Notice {
+	if err := sysproxy.Enable(port, bypass); err != nil {
+		return notice.New(notice.ProxyEnableFailed)
+	}
+	return notice.Notice{}
+}
+
+func (systemProxyAdapter) Disable() notice.Notice {
+	if err := sysproxy.Disable(); err != nil {
+		return notice.New(notice.ProxyDisableFailed)
+	}
+	return notice.Notice{}
+}
+
+// autoStartAdapter 在注册表边界映射固定失败。
+type autoStartAdapter struct{}
+
+func (autoStartAdapter) Enabled() bool { return autostart.Enabled() }
+
+func (autoStartAdapter) Set(enabled bool, exePath string) notice.Notice {
+	if err := autostart.Set(enabled, exePath); err != nil {
+		if enabled {
+			return notice.New(notice.AutoStartEnableFailed)
+		}
+		return notice.New(notice.AutoStartDisableFailed)
+	}
+	return notice.Notice{}
+}
 
 // iconFor 根据状态选择托盘图标。
-func iconFor(s state.AppState) []byte {
+func iconFor(s state.ViewModel) []byte {
 	switch {
-	case s.TunMode:
+	case s.Facts.TunKnown && s.Facts.TunOn:
 		return icons.Blue
-	case s.SystemProxy && s.MihomoRunning:
+	case s.Facts.SystemProxy && s.Facts.Kernel.API.Health == domain.APIUsable:
 		return icons.Green
 	default:
 		return icons.Gray

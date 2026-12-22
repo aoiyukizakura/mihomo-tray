@@ -1,14 +1,16 @@
 package config
 
 import (
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mihomo-tray/notice"
 )
 
 const (
@@ -29,6 +31,9 @@ type Config struct {
 	ControllerAddr string   // 归一化后的 API 地址，形如 127.0.0.1:9090
 	Secret         string   // external-controller 的 secret
 	FakeIPFilter   []string // 规范化后的 bypass 域名
+
+	rawController string // 仅用于宿主分类 D5-2 风险，不直接渲染
+	hasSecret     bool   // 仅表示是否配置了非空 secret
 }
 
 // Default 返回一份可直接使用的默认配置。
@@ -40,21 +45,21 @@ func Default() *Config {
 }
 
 // DefaultPath 返回 mihomo 的默认配置文件路径。
-func DefaultPath() (string, error) {
+func DefaultPath() (string, notice.Notice) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("无法获取用户目录: %w", err)
+		return "", notice.New(notice.ConfigUnreadable)
 	}
-	return filepath.Join(home, ".config", "mihomo", "config.yaml"), nil
+	return filepath.Join(home, ".config", "mihomo", "config.yaml"), notice.Notice{}
 }
 
 // ResolvePath 按 --config > MIHOMO_CONFIG > 默认路径的顺序解析配置文件路径。
-func ResolvePath(explicit string) (string, error) {
+func ResolvePath(explicit string) (string, notice.Notice) {
 	if explicit != "" {
-		return explicit, nil
+		return explicit, notice.Notice{}
 	}
 	if env := os.Getenv(EnvConfigPath); env != "" {
-		return env, nil
+		return env, notice.Notice{}
 	}
 	return DefaultPath()
 }
@@ -62,18 +67,21 @@ func ResolvePath(explicit string) (string, error) {
 // Load 读取并解析配置文件。
 //
 // 失败时返回默认配置与错误：托盘程序应当继续以默认端口运行，并把错误展示给用户。
-func Load(path string) (*Config, error) {
+func Load(path string) (*Config, notice.Notice) {
 	cfg := Default()
 	cfg.Path = path
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return cfg, fmt.Errorf("无法读取配置文件 (%s): %w", path, err)
+		if os.IsNotExist(err) {
+			return cfg, notice.New(notice.ConfigMissing)
+		}
+		return cfg, notice.New(notice.ConfigUnreadable)
 	}
 
 	var raw map[string]interface{}
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return cfg, fmt.Errorf("配置文件解析失败: %w", err)
+		return cfg, notice.WithPosition(notice.ConfigInvalidYAML, yamlErrorLine(err.Error()), 0)
 	}
 
 	if port, ok := intValue(raw["mixed-port"]); ok {
@@ -90,9 +98,27 @@ func Load(path string) (*Config, error) {
 	if secret, ok := raw["secret"].(string); ok {
 		cfg.Secret = secret
 	}
+	cfg.hasSecret = cfg.Secret != ""
+	if rawController, ok := raw["external-controller"].(string); ok {
+		cfg.rawController = strings.TrimSpace(rawController)
+	}
 
 	cfg.FakeIPFilter = parseFakeIPFilter(raw)
-	return cfg, nil
+	return cfg, notice.Notice{}
+}
+
+var yamlLinePattern = regexp.MustCompile(`line ([0-9]+)`)
+
+func yamlErrorLine(text string) int {
+	match := yamlLinePattern.FindStringSubmatch(text)
+	if len(match) != 2 {
+		return 0
+	}
+	line, err := strconv.Atoi(match[1])
+	if err != nil || line <= 0 {
+		return 0
+	}
+	return line
 }
 
 // intValue 把 YAML 里可能出现的数字/数字字符串转成正整数。
