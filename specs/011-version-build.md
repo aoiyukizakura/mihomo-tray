@@ -70,13 +70,21 @@ var version = defaultVersion // 构建脚本以 -ldflags -X 设置，-X 不能�
 
 自动（生成器纯逻辑/fixture Git 仓库，可在 Windows runner 使用 git）：
 
-- [ ] 恰好合法 tag 干净→`vX.Y.Z`；tag 后多个提交→`vX.Y.Z-N-gH`；dirty 非发布→`-dirty`；正式发布 dirty→非零拒绝。
-- [ ] 完整无 tag 有提交→`v0.0.0-<count>-gH`；非 git/空仓库/生成命令失败→失败且不出现默认 `dev`；浅克隆发布/缺标签不得伪称完整或裸哈希。
-- [ ] 非法标签字符（引号、$()、反引号、分号、换行、超长、非正式版本）失败且不传给 shell/linker，日志无原值泄露。
-- [ ] sentinel 注入（如满足文法且区别于真实版本的 `v99.8.7`）完成一次真正 go build 后 `--version` 精确返回该 sentinel，证明 `-X main.version` 符号正确；默认未注入构建返回 `dev`；菜单与诊断版本来自同一变量。
-- [ ] Makefile/CI 使用同一 generator，CI 精确断言、记录日志与实际字节数并检查 ≤8,388,608；脚本失败退出码非零。
+- [x] 恰好合法 tag 干净→`vX.Y.Z`；tag 后多个提交→`vX.Y.Z-N-gH`；dirty 非发布→`-dirty`；正式发布 dirty→非零拒绝。
+- [x] 完整无 tag 有提交→`v0.0.0-<count>-gH`；非 git/空仓库/生成命令失败→失败且不出现默认 `dev`；浅克隆发布/缺标签不得伪称完整或裸哈希。
+- [x] 非法标签字符（引号、$()、反引号、分号、换行、超长、非正式版本）失败且不传给 shell/linker，日志无原值泄露。
+- [x] sentinel 注入（如满足文法且区别于真实版本的 `v99.8.7`）完成一次真正 go build 后 `--version` 精确返回该 sentinel，证明 `-X main.version` 符号正确；默认未注入构建返回 `dev`；菜单与诊断版本来自同一变量。
+- [x] Makefile/CI 使用同一 generator，CI 精确断言、记录日志与实际字节数并检查 ≤8,388,608；脚本失败退出码非零。
 
 手工/集成：
 
-- [ ] 从普通无控制台双击与终端读出 `--version` 不弹 UAC、不产生托盘/内核/配置改动；Windows 交互终端 stdout 若不可见则给出受控捕获方式或单独 subcommand 实现在验收记录里说明，不声称已保证所有启动器可见。
+- [x] 从普通无控制台双击与终端读出 `--version` 不弹 UAC、不产生托盘/内核/配置改动；Windows 交互终端 stdout 若不可见则给出受控捕获方式或单独 subcommand 实现在验收记录里说明，不声称已保证所有启动器可见。
+  - 已通过 PowerShell 管道捕获 GUI 子系统产物：`(& .\mihomo-tray.exe --version | Out-String).Trim()`；`--version` 在实例/UAC/配置之前返回。未验证每个第三方启动器都能显示 stdout。
 - [ ] 正式发布产物菜单底部 `mihomo-tray <实版本>`；注入失败人为构造时构建明确失败，无 `dev` 产物。
+
+## 6. 实施记录（2026-12-22）
+
+- `internal/versiongen` 是 Makefile 的 `tools/build` 与 CI 共用的唯一生成实现；`tools/versiongen` 仅作只读查看入口。构建参数直接传给 `go build`，不经过 shell 拼接；标签/哈希/最终版本逐层白名单校验，错误只返回固定类别。
+- 自动化：`gofmt -l .` 无输出；`go vet ./...` 通过；`go test ./... -count=1` 通过。`internal/versiongen` fixture 覆盖精确/领先 tag、staged/untracked dirty、无 tag、无关 tag、非法/元字符 tag、空库/非库、浅克隆和 Git 关键命令失败；`tools/build` 对真实根模块完成未注入 `dev` 与 sentinel `v99.8.7` 构建，并精确比对 `--version` stdout。
+- 本地实际注入：`go run ./tools/build -output mihomo-tray.exe` 得到并核验 `v0.0.0-6-g97e832d7b560-dirty`，PowerShell 捕获 stdout 完全相等；大小 7,346,176 字节，预算 8,388,608 字节。默认 `go run . --version` 精确输出 `dev`；脏树上 `go run ./tools/versiongen -release` 退出 1，未生成或打印发布版本。
+- CI 已配置 `fetch-depth: 0` / `fetch-tags: true`，使用同一 `tools/build` 并打印预算/实际大小；尚未在远端 runner 执行。

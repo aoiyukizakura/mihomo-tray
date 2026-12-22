@@ -29,6 +29,7 @@ TUN 模式
 开机自启动
 ✅ 操作结果消息（出现时才显示）
 退出
+mihomo-tray <版本号>
 ```
 
 ## 图标颜色
@@ -79,10 +80,15 @@ mihomo-tray.exe --config "D:\clash\config.yaml"
 ### 3. 构建
 
 ```bash
-go build -ldflags="-H windowsgui -s -w" -o mihomo-tray.exe .
+go run .                    # 本地调试，版本为 dev
+go run . --version          # 打印当前版本
+make build                  # 注入 Git 版本，允许带 -dirty
+make release                # 正式构建：要求完整历史和干净工作树
 ```
 
-开发调试时去掉 `-ldflags` 即可看到控制台输出。
+`make build` / `make release` 与 CI 都调用 `tools/build`：版本由 `tools/versiongen` 的同一实现从 Git 标签与提交历史生成，注入后用生成的程序 `--version` 精确核验，并检查产物不超过 8 MiB（8,388,608 字节）。没有正式版本标签时使用 `v0.0.0-<提交总数>-g<12位哈希>`；浅克隆、空仓库和非法标签不会回退为 `dev`。
+
+没有 `make` 时可直接运行 `go run ./tools/build -output mihomo-tray.exe`，正式构建加 `-release`。只查看待注入版本可运行 `go run ./tools/versiongen`。
 
 ### 4. 启动
 

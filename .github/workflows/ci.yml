@@ -10,6 +10,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-go@v5
         with:
@@ -26,5 +29,5 @@ jobs:
       - name: test
         run: go test ./...
 
-      - name: build
-        run: go build -ldflags="-H windowsgui -s -w" -o mihomo-tray.exe .
+      - name: build, verify version and byte budget
+        run: go run ./tools/build -output mihomo-tray.exe

@@ -24,6 +24,7 @@ type Actions interface {
 // Menu 保存菜单项，便于每次状态更新时刷新。
 type Menu struct {
 	actions Actions
+	version string
 
 	mniProxy     *systray.MenuItem
 	mniRule      *systray.MenuItem
@@ -34,11 +35,12 @@ type Menu struct {
 	mniAutoStart *systray.MenuItem
 	mniMessage   *systray.MenuItem
 	mniQuit      *systray.MenuItem
+	mniVersion   *systray.MenuItem
 }
 
 // New 创建菜单并绑定回调。菜单项此时尚未加入（需在 onReady 中调用 Build）。
-func New(actions Actions) *Menu {
-	return &Menu{actions: actions}
+func New(actions Actions, version string) *Menu {
+	return &Menu{actions: actions, version: version}
 }
 
 // Build 创建并加入所有菜单项，只能在 onReady 内调用。
@@ -57,6 +59,8 @@ func (m *Menu) Build() {
 	m.mniMessage = systray.AddMenuItem("", "")
 	m.mniMessage.Hide()
 	m.mniQuit = systray.AddMenuItem("退出", "关闭系统代理并退出")
+	m.mniVersion = systray.AddMenuItem(versionLabel(m.version), "mihomo-tray 版本")
+	m.mniVersion.Disable()
 
 	go m.handleClicks()
 }
@@ -140,6 +144,10 @@ func buildTooltip(s state.AppState) string {
 		tun = "开"
 	}
 	return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s", kernel, s.MihomoMode, proxy, tun)
+}
+
+func versionLabel(version string) string {
+	return "mihomo-tray " + version
 }
 
 // applyCheck 只在状态变化时调用 Check/Uncheck，避免无意义的重绘。

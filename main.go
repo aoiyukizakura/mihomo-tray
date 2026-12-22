@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -23,13 +24,24 @@ import (
 // pollInterval 是状态轮询周期。
 const pollInterval = 5 * time.Second
 
+// defaultVersion 用于未注入版本的本地 go run / go build。
+const defaultVersion = "dev"
+
+// version 由构建脚本通过 -X main.version=<validated> 注入。
+var version = defaultVersion
+
 // mutexName 用于单实例检测。使用 Global 命名空间，跨登录会话也有效。
 const mutexName = `Global\mihomo-tray`
 
 func main() {
 	configPath := flag.String("config", "",
 		"mihomo 配置文件路径（默认 %USERPROFILE%\\.config\\mihomo\\config.yaml，也可用环境变量 MIHOMO_CONFIG 指定）")
+	showVersion := flag.Bool("version", false, "打印版本并退出")
 	flag.Parse()
+	if *showVersion {
+		fmt.Fprintln(os.Stdout, version)
+		return
+	}
 
 	// 已有一个实例在跑时直接退出，避免弹出多余的 UAC 提示。
 	if instanceRunning() {
@@ -76,7 +88,7 @@ func run(configPath string) {
 		shutdownOnce.Do(ctrl.Shutdown)
 	}
 
-	m := menu.New(&actions{ctrl: ctrl, shutdown: shutdown})
+	m := menu.New(&actions{ctrl: ctrl, shutdown: shutdown}, version)
 
 	systray.Run(func() {
 		systray.SetIcon(icons.Gray)

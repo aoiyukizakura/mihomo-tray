@@ -29,3 +29,12 @@ func TestBuildTooltipStopped(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionLabel(t *testing.T) {
+	if got := versionLabel("v99.8.7"); got != "mihomo-tray v99.8.7" {
+		t.Fatalf("versionLabel = %q", got)
+	}
+	if got := versionLabel("dev"); got != "mihomo-tray dev" {
+		t.Fatalf("local versionLabel = %q", got)
+	}
+}
