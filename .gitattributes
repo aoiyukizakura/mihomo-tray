@@ -1,0 +1,9 @@
+# Keep LF in the repository and in working trees on every platform.
+# Windows CI runners default to core.autocrlf=true, which checks text files
+# out as CRLF; `gofmt` insists on LF and would flag every .go file.
+* text=auto eol=lf
+
+# Binary artefacts must never be line-ending converted.
+*.exe binary
+*.dll binary
+*.ico binary
