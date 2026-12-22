@@ -59,10 +59,19 @@ mihomo-tray <版本>                                    // F2，底部
 
 ### 3.3 验收
 
-- [ ] 假时钟：操作失败后超过任意多个 5 秒周期仍在；期间成功提示 8 秒后消失但错误保持。
-- [ ] 不同目标失败并存；无关动作成功不清除它；修复成功仅清除对应问题；D5 告警不被 D1 清除。
-- [ ] 启动配置错误跨默认配置探测、轮询、其他成功操作保持；用户清除后消失；若实现提供成功重读，成功后可清除配置键。
-- [ ] 可点击清除与不能访问 systray 的纯模型单测分别验证，不把菜单 API 当纯函数。
+- [x] 假时钟：操作失败后超过任意多个 5 秒周期仍在；期间成功提示 8 秒后消失但错误保持。
+- [x] 不同目标失败并存；无关动作成功不清除它；修复成功仅清除对应问题；D5 告警不被 D1 清除。
+- [x] 启动配置错误跨默认配置探测、轮询、其他成功操作保持；用户清除后消失；若实现提供成功重读，成功后可清除配置键。
+- [x] 可点击清除与不能访问 systray 的纯模型单测分别验证，不把菜单 API 当纯函数。
+
+### 3.4 实施记录（2026-12-22，T13）
+
+- 状态归属不改：假时钟多轮刷新、不同键并存、无关成功/配置错误保留、修复仅清对应键、清除不影响派生风险以及配置错误跨探测的证据仍在 `C:\Users\samui\Claude-Code\mihomo-tray\state\state_test.go`（包括 `TestSuccessExpiresWithFakeClockAndDoesNotOverwriteIssues`、`TestUnrelatedSuccessAndConfigFailureDoNotEraseEachOther`、`TestClearIssueDoesNotAffectDerivedRisk`）。
+- 呈现边界：`C:\Users\samui\Claude-Code\mihomo-tray\menu\presentation.go` 只从 `state.ViewModel` 的受控字段生成行与动作；固定优先级为风险→配置提示→D1→操作态→成功→事实状态，未知问题码不原样显示，重复码不累加。D1 每条显示受控文案并提示可点击清除，与操作态/成功摘要可同屏；退出未完成告警只出现一次。
+- F1/F5：事实状态区分进行态、未运行、鉴权失败、无响应、外部内核、健康模式与未知；只有确无可用内核或退出/重载在途等真实阻塞才禁用动作，禁用原因写入标题与 tooltip（Windows 托盘单项 tooltip 未必显示，不能作为唯一原因载体）。重载中仍可关闭代理、管理自启动和退出；TUN 未知不伪装为关闭。
+- 点击链路：`C:\Users\samui\Claude-Code\mihomo-tray\menu\menu.go` 经窄 `menuBackend` 适配 systray，问题和动作均为固定槽位，只做增量更新；`C:\Users\samui\Claude-Code\mihomo-tray\menu\menu_test.go` 的 fake backend 验证每个常驻问题点击只提交自己的 `ClearIssue(key)`，清除不触及配置提示/风险，八个动作分别转发；纯模型另测优先级、稳定顺序和禁用表。`main` 已将 `ClearIssue` 接到 controller。
+- 自动验证：`go test ./menu -count=1`、`go test ./... -count=1`、`go vet ./...`、`go test -race ./... -count=1`、`git diff --check` 通过；`go list -deps ./menu` 内部依赖仅 notice/domain/clock/state/menu，未新增依赖、轮询或网络。注入构建（阶段完成前脏树）版本 `v0.0.0-9-g68ba0c4d1f49-dirty`，产物 7,514,112 字节，低于 8,388,608 字节预算，`--version` 精确匹配。
+- 待阶段集成验收：真实 Windows 系统托盘菜单视觉、系统托盘点击烟测及实际内核状态路径本轮未执行；因此 T13 任务项保留未勾选，不把 fake backend 的自动点击测试表述为真实桌面烟测。
 
 ## 4. D2：「复制诊断信息」
 

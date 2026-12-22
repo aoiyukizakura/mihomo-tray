@@ -136,6 +136,9 @@ func (a *actions) SetMode(mode string) { a.ctrl.SetMode(mode) }
 func (a *actions) ToggleTUN()          { a.ctrl.ToggleTUN() }
 func (a *actions) Reload()             { a.ctrl.Reload() }
 func (a *actions) ToggleAutoStart()    { a.ctrl.ToggleAutoStart() }
+func (a *actions) ClearIssue(key state.IssueKey) {
+	a.ctrl.ClearIssue(key)
+}
 
 func (a *actions) Quit() {
 	a.quitOnce.Do(func() {

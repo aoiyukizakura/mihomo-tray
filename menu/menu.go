@@ -1,16 +1,10 @@
 // Package menu 构建并刷新托盘菜单。
 //
-// 它只依赖 state 与 systray：所有业务动作都通过 Actions 接口交给 controller。
+// 它只依赖 state/notice/domain 的数据语言与一层薄菜单后端：所有业务动作都通过 Actions 接口交给 controller。
 package menu
 
 import (
-	"fmt"
-	"strings"
-
-	"github.com/getlantern/systray"
-
 	"mihomo-tray/domain"
-	"mihomo-tray/notice"
 	"mihomo-tray/state"
 )
 
@@ -21,132 +15,231 @@ type Actions interface {
 	ToggleTUN()
 	Reload()
 	ToggleAutoStart()
+	ClearIssue(key state.IssueKey)
 	Quit()
 }
 
-// Menu 保存菜单项，便于每次状态更新时刷新。
+// Menu 保存固定槽位，便于每次状态更新时原地刷新而不重排 Windows 原生菜单。
 type Menu struct {
 	actions Actions
 	version string
+	backend menuBackend
 
-	mniProxy     *systray.MenuItem
-	mniRule      *systray.MenuItem
-	mniGlobal    *systray.MenuItem
-	mniDirect    *systray.MenuItem
-	mniTun       *systray.MenuItem
-	mniReload    *systray.MenuItem
-	mniAutoStart *systray.MenuItem
-	mniMessage   *systray.MenuItem
-	mniQuit      *systray.MenuItem
-	mniVersion   *systray.MenuItem
+	lineSlots   map[string]*menuSlot
+	actionSlots map[actionID]*menuSlot
+	issueSlots  map[state.IssueKey]*menuSlot
+	versionSlot *menuSlot
+}
+
+// menuSlot 记录我们上次向菜单后端写入的呈现状态，避免重复 Hide/Enable 造成闪烁。
+type menuSlot struct {
+	id      string
+	item    menuItem
+	title   string
+	tooltip string
+	shown   bool
+	enabled bool
+}
+
+func (s *menuSlot) setTitle(title string) {
+	if s.title == title {
+		return
+	}
+	s.item.SetTitle(title)
+	s.title = title
+}
+
+func (s *menuSlot) setTooltip(tooltip string) {
+	if s.tooltip == tooltip {
+		return
+	}
+	s.item.SetTooltip(tooltip)
+	s.tooltip = tooltip
+}
+
+func (s *menuSlot) setShown(shown bool) {
+	if s.shown == shown {
+		return
+	}
+	if shown {
+		s.item.Show()
+	} else {
+		s.item.Hide()
+	}
+	s.shown = shown
+}
+
+func (s *menuSlot) setEnabled(enabled bool) {
+	if s.enabled == enabled {
+		return
+	}
+	if enabled {
+		s.item.Enable()
+	} else {
+		s.item.Disable()
+	}
+	s.enabled = enabled
+}
+
+func (s *menuSlot) setChecked(checked bool) {
+	if s.item.Checked() == checked {
+		return
+	}
+	if checked {
+		s.item.Check()
+	} else {
+		s.item.Uncheck()
+	}
 }
 
 // New 创建菜单并绑定回调。菜单项此时尚未加入（需在 onReady 中调用 Build）。
 func New(actions Actions, version string) *Menu {
-	return &Menu{actions: actions, version: version}
+	return newWithBackend(actions, version, systrayBackend{})
+}
+
+func newWithBackend(actions Actions, version string, backend menuBackend) *Menu {
+	return &Menu{
+		actions:     actions,
+		version:     version,
+		backend:     backend,
+		lineSlots:   make(map[string]*menuSlot),
+		actionSlots: make(map[actionID]*menuSlot),
+		issueSlots:  make(map[state.IssueKey]*menuSlot),
+	}
 }
 
 // Build 创建并加入所有菜单项，只能在 onReady 内调用。
 func (m *Menu) Build() {
-	m.mniProxy = systray.AddMenuItem("系统代理", "开启/关闭系统代理")
-	systray.AddSeparator()
+	// 固定槽位先建后藏；Windows 原生菜单按创建顺序显示，后续 Show 不会打乱层级。
+	for _, code := range riskOrder {
+		m.addLineSlot(riskLineID(code))
+	}
+	for _, code := range warningOrder {
+		m.addLineSlot(warningLineID(code))
+	}
+	for _, key := range issueOrder {
+		slot := m.addLineSlot(issueLineID(key))
+		m.issueSlots[key] = slot
+	}
+	m.addLineSlot("operation")
+	m.addLineSlot("success")
+	m.addLineSlot("status")
 
-	m.mniRule = systray.AddMenuItemCheckbox("规则模式", "按规则分流", true)
-	m.mniGlobal = systray.AddMenuItemCheckbox("全局模式", "全部走代理", false)
-	m.mniDirect = systray.AddMenuItemCheckbox("直连模式", "全部直连", false)
-	systray.AddSeparator()
+	m.backend.AddSeparator()
 
-	m.mniTun = systray.AddMenuItemCheckbox("TUN 模式", "开启/关闭虚拟网卡", false)
-	m.mniReload = systray.AddMenuItem("重载配置", "让 mihomo 重新加载配置文件")
-	m.mniAutoStart = systray.AddMenuItemCheckbox("开机自启动", "登录 Windows 时自动运行", false)
-	m.mniMessage = systray.AddMenuItem("", "")
-	m.mniMessage.Hide()
-	m.mniQuit = systray.AddMenuItem("退出", "关闭系统代理并退出")
-	m.mniVersion = systray.AddMenuItem(versionLabel(m.version), "mihomo-tray 版本")
-	m.mniVersion.Disable()
+	initial := make(map[actionID]actionView)
+	for _, action := range renderActions(state.ViewModel{}) {
+		initial[action.id] = action
+	}
+	for _, id := range []actionID{actionProxy, actionRule, actionGlobal, actionDirect, actionTun, actionReload, actionAutoStart, actionQuit} {
+		view := initial[id]
+		item := m.backend.AddItem(view.text, view.tooltip, view.checkable, view.checked)
+		m.actionSlots[id] = &menuSlot{
+			id:      string(id),
+			item:    item,
+			title:   view.text,
+			tooltip: view.tooltip,
+			shown:   true,
+			enabled: true,
+		}
+		if id == actionProxy || id == actionDirect {
+			m.backend.AddSeparator()
+		}
+	}
+
+	versionItem := m.backend.AddItem(versionLabel(m.version), "mihomo-tray 版本", false, false)
+	versionItem.Disable()
+	m.versionSlot = &menuSlot{
+		id:      "version",
+		item:    versionItem,
+		title:   versionLabel(m.version),
+		tooltip: "mihomo-tray 版本",
+		shown:   true,
+		enabled: false,
+	}
 
 	go m.handleClicks()
+	for key, slot := range m.issueSlots {
+		go m.handleIssueClicks(key, slot.item)
+	}
 }
 
-// Apply 根据不可变视图刷新菜单。
+func (m *Menu) addLineSlot(id string) *menuSlot {
+	item := m.backend.AddItem("", "", false, false)
+	item.Hide()
+	slot := &menuSlot{id: id, item: item, shown: false, enabled: true}
+	m.lineSlots[id] = slot
+	return slot
+}
+
+// Apply 根据不可变视图原地刷新固定槽位，不重建菜单，也不覆盖其他类别的信息。
 func (m *Menu) Apply(s state.ViewModel) {
-	applyCheck(m.mniProxy, s.Facts.SystemProxy)
-
-	applyCheck(m.mniRule, s.Facts.Mode == notice.ModeRule)
-	applyCheck(m.mniGlobal, s.Facts.Mode == notice.ModeGlobal)
-	applyCheck(m.mniDirect, s.Facts.Mode == notice.ModeDirect)
-
-	applyCheck(m.mniTun, s.Facts.TunKnown && s.Facts.TunOn)
-	applyCheck(m.mniAutoStart, s.Facts.AutoStart)
-
-	exiting := s.Operation == domain.OpExiting || s.Operation == domain.OpExitIncomplete
-	if exiting {
-		m.mniProxy.Disable()
-		m.mniAutoStart.Disable()
-		m.mniQuit.Disable()
-	} else {
-		m.mniProxy.Enable()
-		m.mniAutoStart.Enable()
-		m.mniQuit.Enable()
+	desired := make(map[string]renderedLine)
+	for _, line := range renderLines(s) {
+		desired[line.id] = line
+	}
+	for id, slot := range m.lineSlots {
+		line, ok := desired[id]
+		if !ok {
+			slot.setShown(false)
+			continue
+		}
+		slot.setTitle(line.text)
+		slot.setTooltip(line.tooltip)
+		slot.setEnabled(true)
+		slot.setShown(true)
 	}
 
-	writable := s.Facts.Kernel.Process.State == domain.ProcessPresentManaged &&
-		s.Facts.Kernel.API.Health == domain.APIUsable && !s.Operation.BlocksKernel() && !exiting
-	if writable {
-		m.mniRule.Enable()
-		m.mniGlobal.Enable()
-		m.mniDirect.Enable()
-		m.mniTun.Enable()
-		m.mniReload.Enable()
-	} else {
-		m.mniRule.Disable()
-		m.mniGlobal.Disable()
-		m.mniDirect.Disable()
-		m.mniTun.Disable()
-		m.mniReload.Disable()
+	for _, view := range renderActions(s) {
+		slot := m.actionSlots[view.id]
+		if slot == nil {
+			continue
+		}
+		slot.setTitle(view.text)
+		slot.setTooltip(view.tooltip)
+		slot.setEnabled(view.enabled)
+		if view.checkable {
+			slot.setChecked(view.checked)
+		}
 	}
 
-	if title := messageTitle(s); title != "" {
-		m.mniMessage.SetTitle(title)
-		m.mniMessage.Show()
-	} else {
-		m.mniMessage.Hide()
-	}
-
-	systray.SetTooltip(buildTooltip(s))
+	m.backend.SetTooltip(buildTooltip(s))
 }
 
-// handleClicks 把菜单点击分发到 Actions。
+// handleClicks 把动作点击分发给 Actions；退出后该循环结束。
 func (m *Menu) handleClicks() {
 	for {
 		select {
-		case <-m.mniProxy.ClickedCh:
+		case <-m.actionSlots[actionProxy].item.Clicked():
 			m.actions.ToggleProxy()
-		case <-m.mniRule.ClickedCh:
+		case <-m.actionSlots[actionRule].item.Clicked():
 			m.actions.SetMode("rule")
-		case <-m.mniGlobal.ClickedCh:
+		case <-m.actionSlots[actionGlobal].item.Clicked():
 			m.actions.SetMode("global")
-		case <-m.mniDirect.ClickedCh:
+		case <-m.actionSlots[actionDirect].item.Clicked():
 			m.actions.SetMode("direct")
-		case <-m.mniTun.ClickedCh:
+		case <-m.actionSlots[actionTun].item.Clicked():
 			m.actions.ToggleTUN()
-		case <-m.mniReload.ClickedCh:
+		case <-m.actionSlots[actionReload].item.Clicked():
 			m.actions.Reload()
-		case <-m.mniAutoStart.ClickedCh:
+		case <-m.actionSlots[actionAutoStart].item.Clicked():
 			m.actions.ToggleAutoStart()
-		case <-m.mniQuit.ClickedCh:
+		case <-m.actionSlots[actionQuit].item.Clicked():
 			m.actions.Quit()
 			return
 		}
 	}
 }
 
-// buildTooltip 生成鼠标悬停提示。
-func buildTooltip(s state.ViewModel) string {
-	kernel := "未运行"
-	if s.Facts.Kernel.API.Health == domain.APIUsable {
-		kernel = "运行中"
+// handleIssueClicks 仅清除被点击的那一个固定键；清 D1 不触碰 D5 风险或配置安全提示。
+func (m *Menu) handleIssueClicks(key state.IssueKey, item menuItem) {
+	for range item.Clicked() {
+		m.actions.ClearIssue(key)
 	}
+}
+
+// buildTooltip 生成托盘图标的悬停提示；单项 tooltip 在 Windows 上不会显示，因此原因必须进标题。
+func buildTooltip(s state.ViewModel) string {
 	proxy := "关"
 	if s.Facts.SystemProxy {
 		proxy = "开"
@@ -158,14 +251,11 @@ func buildTooltip(s state.ViewModel) string {
 			tun = "开"
 		}
 	}
-	mode := string(s.Facts.Mode)
-	if mode == "" {
-		mode = string(notice.ModeUnknown)
+	status := statusLabel(s)
+	if label := operationLabel(s.Operation); label != "" {
+		return "mihomo: " + status + " · 代理: " + proxy + " · TUN: " + tun + " · " + label
 	}
-	if s.Operation.Active() {
-		return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s · %s", kernel, mode, proxy, tun, operationLabel(s.Operation))
-	}
-	return fmt.Sprintf("mihomo: %s · 模式: %s · 代理: %s · TUN: %s", kernel, mode, proxy, tun)
+	return "mihomo: " + status + " · 代理: " + proxy + " · TUN: " + tun
 }
 
 func operationLabel(op domain.OperationState) string {
@@ -197,45 +287,6 @@ func operationLabel(op domain.OperationState) string {
 	}
 }
 
-// messageTitle 将进行态、成功提示、持久问题、风险与配置告警合并显示，任何一类都不覆盖另一类。
-func messageTitle(s state.ViewModel) string {
-	parts := make([]string, 0, 2+len(s.Issues)+len(s.Risks)+len(s.ConfigWarnings))
-	if label := operationLabel(s.Operation); label != "" {
-		if s.Operation != domain.OpExitIncomplete || !containsRisk(s.Risks, state.RiskExitIncomplete) {
-			parts = append(parts, label)
-		}
-	}
-	if s.Success.Valid() {
-		parts = append(parts, "✅ "+s.Success.Text())
-	}
-	if len(s.Issues) > 0 {
-		parts = append(parts, "❌ "+issueTitle(s.Issues[0].Notice))
-		if len(s.Issues) > 1 {
-			parts = append(parts, fmt.Sprintf("另有 %d 个问题，请查看诊断", len(s.Issues)-1))
-		}
-	}
-	for _, risk := range s.Risks {
-		parts = append(parts, "⚠️ "+riskLabel(risk.Code))
-	}
-	for _, warning := range s.ConfigWarnings {
-		parts = append(parts, "⚠️ "+warningLabel(warning.Code))
-	}
-	return strings.Join(parts, "  |  ")
-}
-
-func containsRisk(risks []state.Risk, code state.RiskCode) bool {
-	for _, risk := range risks {
-		if risk.Code == code {
-			return true
-		}
-	}
-	return false
-}
-
-func issueTitle(n notice.Notice) string {
-	return n.Text()
-}
-
 func riskLabel(code state.RiskCode) string {
 	switch code {
 	case state.RiskExitIncomplete:
@@ -251,7 +302,7 @@ func riskLabel(code state.RiskCode) string {
 	case state.RiskProxyKernelUnknown:
 		return "无法确认 mihomo 状态，系统代理仍指向它"
 	default:
-		return string(code)
+		return "检测到未识别的断网风险"
 	}
 }
 
@@ -264,22 +315,10 @@ func warningLabel(code state.WarningCode) string {
 	case state.WarningControllerUncertain:
 		return "无法确认控制 API 是否仅监听本机"
 	default:
-		return string(code)
+		return "检测到未识别的配置安全提示"
 	}
 }
 
 func versionLabel(version string) string {
 	return "mihomo-tray " + version
-}
-
-// applyCheck 只在状态变化时调用 Check/Uncheck，避免无意义的重绘。
-func applyCheck(item *systray.MenuItem, checked bool) {
-	if item.Checked() == checked {
-		return
-	}
-	if checked {
-		item.Check()
-	} else {
-		item.Uncheck()
-	}
 }
