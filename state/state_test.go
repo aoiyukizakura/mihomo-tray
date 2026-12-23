@@ -117,6 +117,80 @@ func TestStaleInflightProbeNeverOverwritesNewerObservation(t *testing.T) {
 	}
 }
 
+func TestStaleHealthyProbeCannotClearNewerRisk(t *testing.T) {
+	started := make(chan int, 2)
+	releaseOld := make(chan struct{})
+	var seq atomic.Int32
+	p, _ := newTestPoller(t, func() domain.ProbeResult {
+		n := int(seq.Add(1))
+		started <- n
+		if n == 1 {
+			<-releaseOld
+			return domain.ProbeResult{
+				SystemProxy: true,
+				Kernel: domain.KernelObservation{
+					Process: domain.ProcessObservation{State: domain.ProcessPresentManaged},
+					API:     domain.APIObservation{Health: domain.APIUsable, Mode: notice.ModeRule},
+				},
+			}
+		}
+		return domain.ProbeResult{
+			SystemProxy: true,
+			Kernel: domain.KernelObservation{
+				Process: domain.ProcessObservation{State: domain.ProcessAbsent},
+				API:     domain.APIObservation{Health: domain.APIUnchecked, Mode: notice.ModeUnknown},
+			},
+		}
+	})
+	p.Trigger()
+	if got := <-started; got != 1 {
+		t.Fatalf("first probe id = %d", got)
+	}
+	p.Trigger() // 在途期间的新请求让旧健康结果失效。
+	close(releaseOld)
+	if got := <-started; got != 2 {
+		t.Fatalf("second probe id = %d", got)
+	}
+	waitFor(t, "较新的风险快照生效", func() bool {
+		v := p.Snapshot()
+		return v.Facts.Kernel.Process.State == domain.ProcessAbsent &&
+			len(v.Risks) == 1 && v.Risks[0].Code == RiskProxyKernelDown
+	})
+	if v := p.Snapshot(); v.Facts.Kernel.API.Health == domain.APIUsable {
+		t.Fatalf("旧健康结果覆盖了新风险: %+v", v)
+	}
+}
+
+func TestPeriodicPollingStaysOneProbePerTickWithRiskDisplayed(t *testing.T) {
+	var probes atomic.Int32
+	p, fake := newTestPoller(t, func() domain.ProbeResult {
+		probes.Add(1)
+		return domain.ProbeResult{
+			SystemProxy: true,
+			Kernel: domain.KernelObservation{
+				Process: domain.ProcessObservation{State: domain.ProcessAbsent},
+				API:     domain.APIObservation{Health: domain.APIUnchecked},
+			},
+		}
+	})
+	p.Start(5 * time.Second)
+	waitFor(t, "启动立即探测一次并派生风险", func() bool {
+		v := p.Snapshot()
+		return probes.Load() == 1 && len(v.Risks) == 1 && v.Risks[0].Code == RiskProxyKernelDown
+	})
+	for i := int32(2); i <= 4; i++ {
+		fake.Advance(5 * time.Second)
+		waitFor(t, "每个周期仅新增一次探测", func() bool { return probes.Load() == i })
+		time.Sleep(5 * time.Millisecond)
+		if got := probes.Load(); got != i {
+			t.Fatalf("周期 %d 探测次数 = %d，期望 %d", i, got, i)
+		}
+		if v := p.Snapshot(); len(v.Risks) != 1 {
+			t.Fatalf("周期 %d 风险丢失: %+v", i, v.Risks)
+		}
+	}
+}
+
 func TestSuccessExpiresWithFakeClockAndDoesNotOverwriteIssues(t *testing.T) {
 	p, fake := newTestPoller(t, nil)
 	p.ReportError(IssueReload, notice.New(notice.ReloadFailed))
@@ -306,10 +380,20 @@ func TestDerivedRiskTable(t *testing.T) {
 		{"unresponsive", Facts{SystemProxy: true, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessPresentManaged}, API: domain.APIObservation{Health: domain.APIUnresponsive}}}, domain.OpReloading, RiskProxyKernelUnresponsive},
 		{"unknown api", Facts{SystemProxy: true, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessUnknown}, API: domain.APIObservation{Health: domain.APIUnchecked}}}, domain.OpReloading, RiskProxyKernelUnknown},
 		{"exit incomplete", Facts{SystemProxy: false}, domain.OpExitIncomplete, RiskExitIncomplete},
+		{"managed usable", Facts{SystemProxy: true, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessPresentManaged}, API: domain.APIObservation{Health: domain.APIUsable}}}, domain.OpIdle, ""},
+		{"proxy off", Facts{SystemProxy: false, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessAbsent}, API: domain.APIObservation{Health: domain.APIUnresponsive}}}, domain.OpIdle, ""},
+		{"starting suppresses", Facts{SystemProxy: true, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessAbsent}, API: domain.APIObservation{Health: domain.APIUnchecked}}}, domain.OpStartingKernel, ""},
+		{"restarting suppresses", Facts{SystemProxy: true, Kernel: domain.KernelObservation{Process: domain.ProcessObservation{State: domain.ProcessPresentManaged}, API: domain.APIObservation{Health: domain.APIUnresponsive}}}, domain.OpRestartingKernel, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := deriveRisks(tc.f, tc.op)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("risks = %+v, want none", got)
+				}
+				return
+			}
 			if len(got) != 1 || got[0].Code != tc.want {
 				t.Fatalf("risks = %+v, want %s", got, tc.want)
 			}

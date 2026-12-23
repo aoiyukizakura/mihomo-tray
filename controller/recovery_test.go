@@ -315,3 +315,159 @@ func TestReloadingRejectsDuplicatesAndConflictsBeforeCompletion(t *testing.T) {
 		t.Fatalf("快速连点后只应发一次重载请求，got %d", reloads)
 	}
 }
+
+func TestDisableProxyRiskDisappearsOnlyAfterConfirmedSnapshot(t *testing.T) {
+	t.Run("success confirms proxy off", func(t *testing.T) {
+		proxy := &fakeProxy{enabled: true}
+		tc := newTestController(t, &fakeKernel{}, proxy, &fakeAutoStart{})
+		tc.poll.Trigger()
+		waitUntil(t, "先确认代理开且内核未运行", func() bool {
+			return hasRisk(tc.poll.Snapshot(), state.RiskProxyKernelDown)
+		})
+		tc.c.DisableProxy()
+		waitUntil(t, "关闭成功后风险随确认快照消失", func() bool {
+			v := tc.poll.Snapshot()
+			return v.Success.Code() == notice.ProxyDisabled && !v.Facts.SystemProxy &&
+				!hasRisk(v, state.RiskProxyKernelDown)
+		})
+		if _, _, disableCalls, _, _ := proxy.state(); disableCalls != 1 {
+			t.Fatalf("disableCalls = %d", disableCalls)
+		}
+	})
+	t.Run("failure keeps risk and reports D1", func(t *testing.T) {
+		proxy := &fakeProxy{enabled: true, disableNotice: notice.New(notice.ProxyDisableFailed)}
+		tc := newTestController(t, &fakeKernel{}, proxy, &fakeAutoStart{})
+		tc.poll.Trigger()
+		waitUntil(t, "先确认断网风险", func() bool {
+			return hasRisk(tc.poll.Snapshot(), state.RiskProxyKernelDown)
+		})
+		tc.c.DisableProxy()
+		waitUntil(t, "关闭失败出现常驻问题", func() bool {
+			_, ok := findIssue(tc.poll.Snapshot(), state.IssueProxyDisable)
+			return ok
+		})
+		v := tc.poll.Snapshot()
+		if !v.Facts.SystemProxy || !hasRisk(v, state.RiskProxyKernelDown) {
+			t.Fatalf("关闭失败后风险必须保留: %+v", v)
+		}
+		issue, _ := findIssue(v, state.IssueProxyDisable)
+		if issue.Code() != notice.ProxyDisableFailed {
+			t.Fatalf("issue = %+v", issue)
+		}
+	})
+}
+
+func TestRestartKernelManagedUnresponsiveShowsRestartingThenRecovers(t *testing.T) {
+	kernel := &fakeKernel{
+		startReady: true,
+		obs: domain.KernelObservation{
+			Process: domain.ProcessObservation{State: domain.ProcessPresentManaged, PID: 4242},
+			API:     domain.APIObservation{Health: domain.APIUnresponsive, Mode: notice.ModeRule, Problem: notice.New(notice.APITimeout)},
+		},
+	}
+	tc := newTestController(t, kernel, &fakeProxy{enabled: true}, &fakeAutoStart{})
+	tc.poll.Trigger()
+	waitUntil(t, "先确认内核无响应", func() bool {
+		return hasRisk(tc.poll.Snapshot(), state.RiskProxyKernelUnresponsive)
+	})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	kernel.mu.Lock()
+	kernel.beforeObserve = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	kernel.mu.Unlock()
+
+	tc.c.RestartKernel()
+	if op := tc.poll.Snapshot().Operation; op != domain.OpRestartingKernel {
+		t.Fatalf("重启受管内核应立即显示重启中，got %s", op)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("后台权威观察未开始")
+	}
+	if v := tc.poll.Snapshot(); v.Operation != domain.OpRestartingKernel || len(v.Risks) != 0 {
+		t.Fatalf("重启中应只显示进行态、暂不把旧事实报成无响应: %+v", v)
+	}
+	close(release)
+	waitUntil(t, "受管内核重启成功并恢复健康", func() bool {
+		v := tc.poll.Snapshot()
+		return v.Operation == domain.OpIdle && v.Success.Code() == notice.KernelRestarted &&
+			v.Facts.Kernel.Process.State == domain.ProcessPresentManaged &&
+			v.Facts.Kernel.API.Health == domain.APIUsable &&
+			!hasRisk(v, state.RiskProxyKernelUnresponsive)
+	})
+	starts, stops, _ := kernel.callCounts()
+	if starts != 1 || stops != 1 {
+		t.Fatalf("starts=%d stops=%d，期望各 1 次", starts, stops)
+	}
+}
+
+func TestLateReloadFailureAfterExitIsDropped(t *testing.T) {
+	kernel := readyKernel()
+	kernel.reloadStarted = make(chan struct{})
+	kernel.releaseReload = make(chan struct{})
+	kernel.reloadFnDone = make(chan struct{})
+	kernel.reloadNotice = notice.New(notice.APIServerError)
+	tc := newTestController(t, kernel, &fakeProxy{enabled: true}, &fakeAutoStart{})
+	tc.poll.Trigger()
+	waitUntil(t, "先确认健康快照", func() bool {
+		return tc.poll.Snapshot().Facts.Kernel.API.Health == domain.APIUsable
+	})
+	tc.c.Reload()
+	select {
+	case <-kernel.reloadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("重载未开始")
+	}
+	tc.c.Shutdown()
+	if op := tc.poll.Snapshot().Operation; op != domain.OpExiting {
+		t.Fatalf("退出态 = %s", op)
+	}
+	close(kernel.releaseReload)
+	select {
+	case <-kernel.reloadFnDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("迟到重载未结束")
+	}
+	time.Sleep(10 * time.Millisecond)
+	v := tc.poll.Snapshot()
+	if v.Operation != domain.OpExiting || len(v.Issues) != 0 || v.Success.Valid() {
+		t.Fatalf("退出后迟到失败被发布: %+v", v)
+	}
+	starts, stops, reloads := kernel.callCounts()
+	if starts != 0 || stops != 1 || reloads != 1 {
+		t.Fatalf("starts=%d stops=%d reloads=%d", starts, stops, reloads)
+	}
+}
+
+func TestReloadTimeoutUnknownTriggersFreshSnapshotAndNoRetry(t *testing.T) {
+	kernel := readyKernel()
+	kernel.reloadNotice = notice.New(notice.APITimeout)
+	tc := newTestController(t, kernel, &fakeProxy{}, &fakeAutoStart{})
+	tc.poll.Trigger()
+	waitUntil(t, "先确认健康快照", func() bool {
+		return tc.poll.Snapshot().Facts.Kernel.API.Health == domain.APIUsable
+	})
+	before := kernel.observeCount()
+	tc.c.Reload()
+	waitUntil(t, "超时给出结果未知的常驻问题", func() bool {
+		v := tc.poll.Snapshot()
+		_, ok := findIssue(v, state.IssueReload)
+		return ok && v.Operation == domain.OpIdle
+	})
+	issue, _ := findIssue(tc.poll.Snapshot(), state.IssueReload)
+	if issue.Code() != notice.ReloadResultUnknown {
+		t.Fatalf("超时映射 = %s", issue.Code())
+	}
+	waitUntil(t, "失败后刷新快照", func() bool { return kernel.observeCount() > before })
+	time.Sleep(30 * time.Millisecond)
+	if _, _, reloads := kernel.callCounts(); reloads != 1 {
+		t.Fatalf("超时后自动重试: reloads=%d", reloads)
+	}
+}
