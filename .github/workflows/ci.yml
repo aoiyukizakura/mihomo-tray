@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags:
+      - 'v*.*.*'
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -13,6 +19,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -27,7 +34,105 @@ jobs:
         run: go vet ./...
 
       - name: test
-        run: go test ./...
+        run: go test ./... -count=1
 
-      - name: build, verify version and byte budget
-        run: go run ./tools/build -output mihomo-tray.exe
+  build:
+    needs: test
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: build release artifact, verify version and byte budget
+        id: build
+        shell: pwsh
+        run: |
+          $output = & go run ./tools/build -release -output mihomo-tray.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output | ForEach-Object { Write-Host $_ }
+          $versionLine = $output | Where-Object { $_ -match '^version: ' } | Select-Object -Last 1
+          if (-not $versionLine) {
+            Write-Error 'build did not report a version'
+            exit 1
+          }
+          $version = $versionLine.Substring('version: '.Length).Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $hash = (Get-FileHash -LiteralPath mihomo-tray.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  mihomo-tray.exe" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+
+      - name: upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-tray-${{ steps.build.outputs.version }}
+          path: |
+            mihomo-tray.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.result == 'success' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mihomo-tray-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$VERSION" != "$REF_NAME" ]; then
+              echo "Built version does not match the pushed tag." >&2
+              exit 1
+            fi
+            RELEASE_TAG="$REF_NAME"
+            RELEASE_TITLE="$REF_NAME"
+            CREATE_TARGET=(--verify-tag)
+          else
+            RELEASE_TAG="build-${VERSION}-run${GITHUB_RUN_NUMBER}"
+            RELEASE_TITLE="${VERSION} (manual prerelease)"
+            CREATE_TARGET=(--target "$COMMIT_SHA")
+          fi
+
+          cat > release-notes.md <<EOF
+          Automated prerelease build from the CI workflow.
+
+          - Version: \`${VERSION}\`
+          - Commit: \`${COMMIT_SHA}\`
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          The executable is built with \`go run ./tools/build -release\`.
+          \`SHA256SUMS.txt\` contains the SHA-256 checksum of \`mihomo-tray.exe\`.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/mihomo-tray.exe dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/mihomo-tray.exe dist/SHA256SUMS.txt \
+              --title "$RELEASE_TITLE" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false \
+              "${CREATE_TARGET[@]}"
+          fi

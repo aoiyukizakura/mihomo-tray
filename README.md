@@ -121,7 +121,13 @@ go vet ./...
 go test ./...
 ```
 
-单测覆盖解析规则、API 请求（含鉴权头）、系统代理例外拼接、状态轮询与消息过期、控制器动作顺序（退出时先关代理再停内核）、菜单文案。CI 在 `windows-latest` 上跑 gofmt / vet / test / 构建。
+单测覆盖解析规则、API 请求（含鉴权头）、系统代理例外拼接、状态轮询与消息过期、控制器动作顺序（退出时先关代理再停内核）、菜单文案。CI 在 `windows-latest` 上跑 gofmt / vet / test，以及带版本与体积门禁的 `-release` 构建，并上传构建产物到 Actions Artifacts。
+
+构建通过后自动发布 GitHub Release：
+
+- 推送 `vX.Y.Z` 版本 tag（例如 `git tag v0.1.0 && git push origin v0.1.0`）：测试和构建成功后，自动创建同名 tag 的 **Pre-release**，附 `mihomo-tray.exe` 与 `SHA256SUMS.txt`。
+- 在 Actions 页面手动运行 `CI` 工作流：从所选分支构建并创建 **Pre-release**，使用 `build-<版本>-run<运行号>` 标签；在已有版本 tag 上手动运行则使用该 tag。
+- 自动发布一律先标记为 Pre-release，不直接设为 Latest；确认产物后再在 GitHub Release 页面手动提升为正式版。普通 `main` 推送和 PR 只运行测试与构建，不创建 Release。
 
 ## 设计取舍
 
